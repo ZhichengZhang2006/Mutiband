@@ -1,0 +1,414 @@
+"""DM-OBNet: Dual-Manifold Operator-Bilateral Multi-Band Network for Underwater Image Enhancement.
+
+Three core innovations over Multiband-A0:
+1. Factorized Dual-Manifold 3D Bilateral Multi-Band Operator Field (`DualOpticalGuidance` + 5D `grid_sample`).
+2. Water-Conditioned Spectral-Fourier Dual-Stage Operator Cascade (`WaterMomentEncoder` + `CoarseFFTBlock` + 2-Stage Cascade).
+3. Shift-Invariant Anisotropic Zero-Phase Directional Sub-Band Transfer (`ShiftInvariantDirectionalBands`).
+"""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def resize(features: torch.Tensor, size) -> torch.Tensor:
+    if features.shape[-2:] == tuple(size):
+        return features
+    return F.interpolate(features, size=size, mode="bilinear", align_corners=False)
+
+
+class DualOpticalGuidance(nn.Module):
+    """Predicts disentangled luminance (g_lum) and red-attenuation (g_att) guidance maps in (0, 1)."""
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(7, 16, 1),
+            nn.SiLU(),
+            nn.Conv2d(16, 2, 1),
+        )
+        # Zero-init final layer so guidance starts from exact physical anchors.
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, image: torch.Tensor):
+        with torch.autocast(device_type=image.device.type, enabled=False):
+            x = image.float().clamp(0.0, 1.0)
+            r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+            y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            gb_max = torch.maximum(g, b)
+            att_raw = gb_max - r  # in [-1, 1]
+            c_min = torch.minimum(r, gb_max)
+            c_max = torch.maximum(r, gb_max)
+            chroma_span = c_max - c_min
+
+            feat = torch.cat((x, y, att_raw, c_min, chroma_span), dim=1)
+            delta = self.net(feat)
+
+            anchor_lum = y.clamp(1e-4, 1.0 - 1e-4)
+            anchor_att = (0.5 * (att_raw + 1.0)).clamp(1e-4, 1.0 - 1e-4)
+            logits_lum = torch.logit(anchor_lum) + delta[:, 0:1]
+            logits_att = torch.logit(anchor_att) + delta[:, 1:2]
+            return torch.sigmoid(logits_lum), torch.sigmoid(logits_att)
+
+
+class WaterMomentEncoder(nn.Module):
+    """Extracts 24-dim water-medium radiometric sufficient statistics for global FiLM conditioning."""
+
+    QUANTILES = (0.05, 0.25, 0.50, 0.75, 0.95)
+
+    def __init__(self, width: int):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(24, width),
+            nn.SiLU(),
+            nn.Linear(width, width),
+        )
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=image.device.type, enabled=False):
+            x = image.float()
+            b = x.shape[0]
+            # Pool to fixed 64x64 for resolution-invariant & fast quantile statistics.
+            pooled = F.adaptive_avg_pool2d(x, (64, 64)).flatten(2)  # (B, 3, 4096)
+            mean = pooled.mean(dim=-1)  # (B, 3)
+            centered = pooled - mean.unsqueeze(-1)
+            std = centered.square().mean(dim=-1).clamp_min(1e-8).sqrt()  # (B, 3)
+
+            # Quantiles per channel: (5, B, 3) -> (B, 15)
+            q_tensor = torch.tensor(self.QUANTILES, device=x.device, dtype=x.dtype)
+            quants = torch.quantile(pooled, q_tensor, dim=-1).permute(1, 2, 0).reshape(b, 15)
+
+            # Upper-triangular RGB covariance: cov(R,G), cov(R,B), cov(G,B) -> (B, 3)
+            cov_rg = (centered[:, 0] * centered[:, 1]).mean(dim=-1, keepdim=True)
+            cov_rb = (centered[:, 0] * centered[:, 2]).mean(dim=-1, keepdim=True)
+            cov_gb = (centered[:, 1] * centered[:, 2]).mean(dim=-1, keepdim=True)
+
+            stats = torch.cat((mean, std, quants, cov_rg, cov_rb, cov_gb), dim=1)  # (B, 24)
+        return self.mlp(stats)
+
+
+class WaterConvBlock(nn.Module):
+    """Depthwise separable conv block with optional water-statistic FiLM conditioning."""
+
+    def __init__(self, width: int, dilation: int = 1, use_film: bool = True):
+        super().__init__()
+        self.depth = nn.Conv2d(width, width, 3, padding=dilation, dilation=dilation, groups=width)
+        self.norm = nn.GroupNorm(4, width)
+        self.mix = nn.Conv2d(width, width, 1)
+        self.use_film = use_film
+        if use_film:
+            self.film = nn.Linear(width, 2 * width)
+            nn.init.zeros_(self.film.weight)
+            nn.init.zeros_(self.film.bias)
+
+    def forward(self, x: torch.Tensor, w_emb: torch.Tensor = None) -> torch.Tensor:
+        h = self.norm(self.depth(x))
+        if self.use_film and w_emb is not None:
+            scale, shift = self.film(w_emb).chunk(2, dim=1)
+            h = h * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
+        return x + self.mix(F.silu(h))
+
+
+class CoarseFFTBlock(nn.Module):
+    """Global spectral-domain 1x1 mixing in 2D RFFT space on coarse grids (FP32)."""
+
+    def __init__(self, width: int):
+        super().__init__()
+        self.spec_mlp = nn.Sequential(
+            nn.Conv2d(2 * width, 2 * width, 1),
+            nn.SiLU(),
+            nn.Conv2d(2 * width, 2 * width, 1),
+        )
+        self.gamma = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h, w = x.shape[-2:]
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float()
+            freq = torch.fft.rfft2(xf, norm="ortho")
+            spec = torch.cat((freq.real, freq.imag), dim=1)
+            spec = self.spec_mlp(spec)
+            re, im = spec.chunk(2, dim=1)
+            out = torch.fft.irfft2(torch.complex(re, im), s=(h, w), norm="ortho")
+        return x + self.gamma.to(x.dtype) * out.to(x.dtype)
+
+
+class ShiftInvariantDirectionalBands(nn.Module):
+    """Undecimated a trous binomial pyramid + zero-phase 2nd-order anisotropic Hessian bands."""
+
+    def __init__(self, use_directional: bool = True, band_type: str = "atrous"):
+        super().__init__()
+        self.use_directional = use_directional
+        self.band_type = band_type
+        self.n_bands = 8 if (band_type == "atrous" and use_directional) else 3
+
+        # 5-tap separable binomial kernel [1, 4, 6, 4, 1] / 16
+        k1d = torch.tensor([1.0, 4.0, 6.0, 4.0, 1.0], dtype=torch.float32) / 16.0
+        self.register_buffer("k_h", k1d.view(1, 1, 1, 5).repeat(3, 1, 1, 1), persistent=False)
+        self.register_buffer("k_v", k1d.view(1, 1, 5, 1).repeat(3, 1, 1, 1), persistent=False)
+
+        # Zero-phase symmetric 2nd-order Hessian kernels (DC = 0, real Fourier response)
+        k_xx = torch.tensor([[0.0, 0.0, 0.0], [1.0, -2.0, 1.0], [0.0, 0.0, 0.0]], dtype=torch.float32) / 4.0
+        k_yy = torch.tensor([[0.0, 1.0, 0.0], [0.0, -2.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32) / 4.0
+        k_xy = torch.tensor([[1.0, 0.0, -1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 1.0]], dtype=torch.float32) / 4.0
+        self.register_buffer("k_xx", k_xx.view(1, 1, 3, 3).repeat(3, 1, 1, 1), persistent=False)
+        self.register_buffer("k_yy", k_yy.view(1, 1, 3, 3).repeat(3, 1, 1, 1), persistent=False)
+        self.register_buffer("k_xy", k_xy.view(1, 1, 3, 3).repeat(3, 1, 1, 1), persistent=False)
+
+    def _atrous_smooth(self, x: torch.Tensor, dilation: int) -> torch.Tensor:
+        p = 2 * dilation
+        xh = F.pad(x, (p, p, 0, 0), mode="reflect")
+        xh = F.conv2d(xh, self.k_h, dilation=(1, dilation), groups=3)
+        xv = F.pad(xh, (0, 0, p, p), mode="reflect")
+        return F.conv2d(xv, self.k_v, dilation=(dilation, 1), groups=3)
+
+    def _hessian(self, x: torch.Tensor, kernel: torch.Tensor, dilation: int = 1) -> torch.Tensor:
+        xp = F.pad(x, (dilation, dilation, dilation, dilation), mode="reflect")
+        return F.conv2d(xp, kernel, dilation=dilation, groups=3)
+
+    def forward(self, x: torch.Tensor):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float()
+            if self.band_type == "pool":
+                size = xf.shape[-2:]
+                fine = xf
+                bands = []
+                for stride in (2, 4, 8):
+                    blur = resize(F.avg_pool2d(xf, stride), size)
+                    bands.append(fine - blur)
+                    fine = blur
+                return bands
+
+            l1 = self._atrous_smooth(xf, 1)
+            l2 = self._atrous_smooth(l1, 2)
+            l3 = self._atrous_smooth(l2, 4)
+            bands = [xf - l1, l1 - l2, l2 - l3]
+            if self.use_directional:
+                bands.extend([
+                    self._hessian(xf, self.k_xx, 1),
+                    self._hessian(xf, self.k_yy, 1),
+                    self._hessian(xf, self.k_xy, 1),
+                    self._hessian(l1, self.k_xx, 2),
+                    self._hessian(l1, self.k_yy, 2),
+                ])
+            return bands
+
+
+class DMOBNet(nn.Module):
+    """Dual-Manifold Operator-Bilateral Multi-Band Network."""
+
+    def __init__(
+        self,
+        width: int = 56,
+        num_bins: int = 8,
+        max_affine_delta: float = 2.0,
+        max_band_gain: float = 2.0,
+        use_dual_manifold: bool = True,
+        use_water_film: bool = True,
+        use_coarse_fft: bool = True,
+        use_cascade: bool = True,
+        use_directional: bool = True,
+        band_type: str = "atrous",
+    ):
+        super().__init__()
+        if width % 4 != 0:
+            raise ValueError("width must be divisible by 4 for GroupNorm(4, width)")
+        if num_bins < 2 or num_bins % 2 != 0:
+            raise ValueError("num_bins must be an even integer >= 2")
+
+        self.width = width
+        self.num_bins = num_bins
+        self.fine_bins = num_bins // 2
+        self.max_affine_delta = max_affine_delta
+        self.max_band_gain = max_band_gain
+        self.use_dual_manifold = use_dual_manifold
+        self.use_water_film = use_water_film
+        self.use_coarse_fft = use_coarse_fft
+        self.use_cascade = use_cascade
+        self.use_directional = use_directional
+        self.band_type = band_type
+
+        if use_dual_manifold:
+            self.guidance = DualOpticalGuidance()
+        if use_water_film:
+            self.water_encoder = WaterMomentEncoder(width)
+
+        # Stage 1: Coarse 3-scale encoder-decoder for radiometric & backscatter operator grids
+        self.s1_stem = nn.Conv2d(54, width, 3, padding=1)
+        self.s1_e1 = nn.ModuleList([WaterConvBlock(width, 1, use_water_film), WaterConvBlock(width, 2, use_water_film)])
+        self.s1_down1 = nn.Conv2d(width, width, 3, stride=2, padding=1)
+        self.s1_e2 = nn.ModuleList([WaterConvBlock(width, 1, use_water_film), WaterConvBlock(width, 2, use_water_film)])
+        self.s1_fft2 = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s1_down2 = nn.Conv2d(width, width, 3, stride=2, padding=1)
+        self.s1_e3 = nn.ModuleList([WaterConvBlock(width, 1, use_water_film), WaterConvBlock(width, 2, use_water_film)])
+        self.s1_fft3 = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s1_summary = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(width, width, 1), nn.SiLU())
+        self.s1_fuse2 = nn.Conv2d(2 * width, width, 1)
+        self.s1_d2 = WaterConvBlock(width, 1, use_water_film)
+        self.s1_fuse1 = nn.Conv2d(2 * width, width, 1)
+        self.s1_d1 = WaterConvBlock(width, 1, use_water_film)
+
+        s1_out_ch = (2 * 12 * num_bins) if use_dual_manifold else 12
+        self.s1_head = nn.Sequential(
+            nn.Conv2d(width, width, 1),
+            nn.SiLU(),
+            nn.Conv2d(width, s1_out_ch, 1),
+        )
+        nn.init.zeros_(self.s1_head[-1].weight)
+        nn.init.zeros_(self.s1_head[-1].bias)
+
+        # Stage 2: Feedback-aware spectral detail & directional transfer
+        self.basis = ShiftInvariantDirectionalBands(use_directional=use_directional, band_type=band_type)
+        n_bands = self.basis.n_bands
+
+        self.s2_fuse_in = nn.Conv2d(48 + width, width, 1)
+        self.s2_local = nn.ModuleList([WaterConvBlock(width, 1, use_water_film), WaterConvBlock(width, 2, use_water_film)])
+        self.s2_down = nn.Conv2d(width, width, 3, stride=2, padding=1)
+        self.s2_ctx = WaterConvBlock(width, 1, use_water_film)
+        self.s2_fft = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s2_fuse_out = nn.Conv2d(2 * width, width, 1)
+
+        if use_dual_manifold:
+            s2_out_ch = 3 * self.fine_bins + 9 * n_bands + n_bands * self.fine_bins
+        else:
+            s2_out_ch = 3 + 9 * n_bands + n_bands
+        self.s2_head = nn.Sequential(
+            nn.Conv2d(width, width, 1),
+            nn.SiLU(),
+            nn.Conv2d(width, s2_out_ch, 1),
+        )
+        nn.init.zeros_(self.s2_head[-1].weight)
+        nn.init.zeros_(self.s2_head[-1].bias)
+
+        self._xy_cache = {}
+
+    def _get_xy_grid(self, batch: int, h: int, w: int, device, dtype) -> torch.Tensor:
+        key = (h, w, device, dtype)
+        if key not in self._xy_cache:
+            yy = (torch.arange(h, device=device, dtype=dtype) + 0.5) / h * 2.0 - 1.0
+            xx = (torch.arange(w, device=device, dtype=dtype) + 0.5) / w * 2.0 - 1.0
+            gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+            self._xy_cache[key] = torch.stack((gx, gy), dim=-1)[None, None]  # (1, 1, H, W, 2)
+        return self._xy_cache[key].expand(batch, -1, -1, -1, -1)
+
+    def _slice_bilateral(self, grid_5d: torch.Tensor, guidance: torch.Tensor) -> torch.Tensor:
+        # grid_5d: (B, C, D, Hg, Wg), guidance: (B, 1, H, W) in (0, 1)
+        b, _, h, w = guidance.shape
+        xy = self._get_xy_grid(b, h, w, grid_5d.device, grid_5d.dtype)
+        gz = (2.0 * guidance - 1.0).permute(0, 2, 3, 1).unsqueeze(1)  # (B, 1, H, W, 1)
+        sample_grid = torch.cat((xy, gz), dim=-1)  # (B, 1, H, W, 3)
+        sliced = F.grid_sample(
+            grid_5d,
+            sample_grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=False,
+        )
+        return sliced.squeeze(2)  # (B, C, H, W)
+
+    @staticmethod
+    def _run_blocks(blocks: nn.ModuleList, x: torch.Tensor, w_emb: torch.Tensor) -> torch.Tensor:
+        for blk in blocks:
+            x = blk(x, w_emb)
+        return x
+
+    def forward(self, image: torch.Tensor, return_aux: bool = False):
+        b, _, h, w = image.shape
+        w_emb = self.water_encoder(image) if self.use_water_film else None
+
+        if self.use_dual_manifold:
+            g_lum, g_att = self.guidance(image)
+        else:
+            g_lum = g_att = None
+
+        # Coarse-grid physical stem (H/4 x W/4)
+        packed = F.pixel_unshuffle(image, 4)  # (B, 48, H/4, W/4)
+        scene = packed.unflatten(1, (3, 16)).mean(dim=2).mean(dim=(-2, -1), keepdim=True).expand(-1, -1, *packed.shape[-2:])
+        c_r, c_g, c_b = image[:, 0:1], image[:, 1:2], image[:, 2:3]
+        c_y = 0.2126 * c_r + 0.7152 * c_g + 0.0722 * c_b
+        c_gb = torch.maximum(c_g, c_b)
+        c_cues = F.avg_pool2d(torch.cat((c_y, c_gb - c_r, torch.minimum(c_r, c_gb)), dim=1), 4)
+        stem_in = torch.cat((2.0 * packed - 1.0, 2.0 * scene - 1.0, 2.0 * c_cues - 1.0), dim=1)
+
+        # Stage 1: Coarse 3-scale U-Net
+        e1 = self._run_blocks(self.s1_e1, self.s1_stem(stem_in), w_emb)
+        e2 = self.s1_fft2(self._run_blocks(self.s1_e2, self.s1_down1(e1), w_emb))
+        e3 = self.s1_fft3(self._run_blocks(self.s1_e3, self.s1_down2(e2), w_emb))
+        e3 = e3 + self.s1_summary(e3)
+
+        d2 = self.s1_d2(self.s1_fuse2(torch.cat((e2, resize(e3, e2.shape[-2:])), dim=1)), w_emb)
+        feat_s1 = self.s1_d1(self.s1_fuse1(torch.cat((e1, resize(d2, e1.shape[-2:])), dim=1)), w_emb)
+        raw_s1 = self.s1_head(feat_s1)
+
+        # Radiometric operator reconstruction in FP32
+        with torch.autocast(device_type=image.device.type, enabled=False):
+            img_f = image.float()
+            s1_f = raw_s1.float()
+            hg, wg = s1_f.shape[-2:]
+            if self.use_dual_manifold:
+                grid_lum, grid_att = s1_f.chunk(2, dim=1)
+                grid_lum = grid_lum.view(b, 12, self.num_bins, hg, wg)
+                grid_att = grid_att.view(b, 12, self.num_bins, hg, wg)
+                aff_lum = self._slice_bilateral(grid_lum, g_lum)
+                aff_att = self._slice_bilateral(grid_att, g_att)
+                aff = aff_lum + aff_att
+            else:
+                grid_lum = grid_att = None
+                aff = resize(s1_f, (h, w))
+
+            delta_mat = self.max_affine_delta * aff[:, :9].tanh().unflatten(1, (3, 3))
+            eye3 = torch.eye(3, device=img_f.device, dtype=img_f.dtype).view(1, 3, 3, 1, 1)
+            mat_a = eye3 + delta_mat
+            bias_b = aff[:, 9:12]
+            j1_tilde = (mat_a * img_f[:, None]).sum(dim=2) + bias_b
+
+        # Stage 2: Feedback-aware spectral detail & directional transfer
+        s2_img = j1_tilde if self.use_cascade else img_f
+        packed_s2 = F.pixel_unshuffle(s2_img.to(feat_s1.dtype), 4)
+        s2_in = self.s2_fuse_in(torch.cat((2.0 * packed_s2 - 1.0, feat_s1), dim=1))
+        s2_loc = self._run_blocks(self.s2_local, s2_in, w_emb)
+        s2_ctx = self.s2_fft(self.s2_ctx(self.s2_down(s2_loc), w_emb))
+        feat_s2 = self.s2_fuse_out(torch.cat((s2_loc, resize(s2_ctx, s2_loc.shape[-2:])), dim=1))
+        raw_s2 = self.s2_head(feat_s2)
+
+        bands = self.basis(s2_img)
+        n_bands = self.basis.n_bands
+
+        with torch.autocast(device_type=image.device.type, enabled=False):
+            s2_f = raw_s2.float()
+            if self.use_dual_manifold:
+                c2_end = 3 * self.fine_bins
+                m_end = c2_end + 9 * n_bands
+                grid_c2 = s2_f[:, :c2_end].view(b, 3, self.fine_bins, hg, wg)
+                delta_c2 = self._slice_bilateral(grid_c2, g_att)
+                mats_coarse = s2_f[:, c2_end:m_end]
+                grid_gate = s2_f[:, m_end:].view(b, n_bands, self.fine_bins, hg, wg)
+                gates = 2.0 * torch.sigmoid(self._slice_bilateral(grid_gate, g_att))
+            else:
+                delta_c2 = resize(s2_f[:, :3], (h, w))
+                mats_coarse = s2_f[:, 3 : 3 + 9 * n_bands]
+                gates = 2.0 * torch.sigmoid(resize(s2_f[:, 3 + 9 * n_bands :], (h, w)))
+
+            detail = torch.zeros_like(img_f)
+            for k, (band, mat_k) in enumerate(zip(bands, mats_coarse.split(9, dim=1))):
+                mat_up = (self.max_band_gain * resize(mat_k, (h, w)).tanh()).unflatten(1, (3, 3))
+                transferred = (mat_up * band[:, None]).sum(dim=2)
+                detail = detail + gates[:, k : k + 1] * transferred
+
+            out = j1_tilde + delta_c2 + detail
+
+        if return_aux:
+            aux = {
+                "j1": j1_tilde,
+                "grid_lum": grid_lum,
+                "grid_att": grid_att,
+                "g_lum": g_lum,
+                "g_att": g_att,
+            }
+            return out, aux
+        return out
+
+
+def build_dm_obnet(**kwargs) -> DMOBNet:
+    return DMOBNet(**kwargs)

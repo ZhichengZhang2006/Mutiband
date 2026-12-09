@@ -1,0 +1,174 @@
+"""Phase-Consistent and Operator-Manifold Objective for DM-OBNet."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def local_ssim_5(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    pred_mean = F.avg_pool2d(prediction, 5, stride=1)
+    target_mean = F.avg_pool2d(target, 5, stride=1)
+    pred_var = (F.avg_pool2d(prediction.square(), 5, stride=1) - pred_mean.square()).clamp_min(0.0)
+    target_var = (F.avg_pool2d(target.square(), 5, stride=1) - target_mean.square()).clamp_min(0.0)
+    cov = F.avg_pool2d(prediction * target, 5, stride=1) - pred_mean * target_mean
+    num = (2.0 * pred_mean * target_mean + 1e-4) * (2.0 * cov + 9e-4)
+    den = (pred_mean.square() + target_mean.square() + 1e-4) * (pred_var + target_var + 9e-4)
+    return (num / den).mean()
+
+
+class GaussianSSIM11(nn.Module):
+    """Differentiable 11x11 Gaussian SSIM matching skimage population-covariance protocol."""
+
+    def __init__(self, channels: int = 3):
+        super().__init__()
+        coords = torch.arange(11, dtype=torch.float32) - 5.0
+        g1d = torch.exp(-(coords ** 2) / (2.0 * 1.5 ** 2))
+        g1d = g1d / g1d.sum()
+        g2d = (g1d[:, None] * g1d[None, :]).view(1, 1, 11, 11).repeat(channels, 1, 1, 1)
+        self.register_buffer("window", g2d, persistent=False)
+        self.channels = channels
+
+    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        w = self.window.to(device=prediction.device, dtype=prediction.dtype)
+        mu1 = F.conv2d(prediction, w, groups=self.channels)
+        mu2 = F.conv2d(target, w, groups=self.channels)
+        mu1_sq = mu1.square()
+        mu2_sq = mu2.square()
+        mu12 = mu1 * mu2
+        sigma1_sq = (F.conv2d(prediction.square(), w, groups=self.channels) - mu1_sq).clamp_min(0.0)
+        sigma2_sq = (F.conv2d(target.square(), w, groups=self.channels) - mu2_sq).clamp_min(0.0)
+        sigma12 = F.conv2d(prediction * target, w, groups=self.channels) - mu12
+        num = (2.0 * mu12 + 1e-4) * (2.0 * sigma12 + 9e-4)
+        den = (mu1_sq + mu2_sq + 1e-4) * (sigma1_sq + sigma2_sq + 9e-4)
+        return (num / den).mean()
+
+
+def trusted_edge_loss(prediction: torch.Tensor, target: torch.Tensor, raw: torch.Tensor) -> torch.Tensor:
+    weights = prediction.new_tensor([0.2126, 0.7152, 0.0722])[None, :, None, None]
+    luma = [(t * weights).sum(1) for t in (prediction, target, raw)]
+    losses = []
+    for dim in (-1, -2):
+        pred_e, tgt_e, raw_e = [v.diff(dim=dim) for v in luma]
+        trusted = (tgt_e * raw_e > 0) & (raw_e.abs() >= 0.035) & (tgt_e.abs() >= 0.035)
+        ref = torch.minimum(tgt_e.abs(), raw_e.abs())
+        violation = (ref - pred_e * tgt_e.sign()).clamp_min(0.0)
+        losses.append((violation * trusted).sum() / trusted.sum().clamp_min(1))
+    return sum(losses)
+
+
+def fourier_amp_phase_loss(prediction: torch.Tensor, target: torch.Tensor):
+    pf = torch.fft.rfft2(prediction.clamp(0.0, 1.0).float(), norm="ortho")
+    tf = torch.fft.rfft2(target.float(), norm="ortho")
+    amp_p = torch.sqrt(pf.real.square() + pf.imag.square() + 1e-8)
+    amp_t = torch.sqrt(tf.real.square() + tf.imag.square() + 1e-8)
+    l_amp = F.l1_loss(amp_p, amp_t)
+
+    cos_sim = (pf.real * tf.real + pf.imag * tf.imag) / (amp_p * amp_t + 1e-8)
+    weight = amp_t / (amp_t.mean(dim=(-2, -1), keepdim=True) + 1e-6)
+    l_phase = (weight * (1.0 - cos_sim)).mean()
+    return l_amp, l_phase
+
+
+def operator_iso_depth_tv(aux: dict) -> torch.Tensor:
+    """Spatial-only TV on 3D bilateral operator grids (smooth on iso-depth surfaces, sharp across bins)."""
+    loss = 0.0
+    count = 0
+    for key in ("grid_lum", "grid_att"):
+        g = aux.get(key)
+        if g is not None:
+            tv_w = g.diff(dim=-1).abs().mean()
+            tv_h = g.diff(dim=-2).abs().mean()
+            loss = loss + tv_w + tv_h
+            count += 1
+    if count == 0:
+        return torch.tensor(0.0)
+    return loss / count
+
+
+class PhaseOperatorLoss(nn.Module):
+    def __init__(
+        self,
+        w_log_mse: float = 1.0,
+        w_charb: float = 2.0,
+        w_ssim5: float = 0.4,
+        w_ssim11: float = 0.4,
+        w_edge: float = 1.0,
+        w_amp: float = 0.05,
+        w_phase: float = 0.05,
+        w_j1: float = 0.15,
+        w_op_tv: float = 0.01,
+        w_perc: float = 0.0,
+    ):
+        super().__init__()
+        self.w_log_mse = w_log_mse
+        self.w_charb = w_charb
+        self.w_ssim5 = w_ssim5
+        self.w_ssim11 = w_ssim11
+        self.w_edge = w_edge
+        self.w_amp = w_amp
+        self.w_phase = w_phase
+        self.w_j1 = w_j1
+        self.w_op_tv = w_op_tv
+        self.w_perc = w_perc
+        self.ssim11 = GaussianSSIM11(channels=3)
+        self.vgg_slices = None
+        if w_perc > 0.0:
+            self._init_vgg()
+
+    def _init_vgg(self):
+        from torchvision.models import vgg16
+
+        vgg = vgg16(weights="IMAGENET1K_V1").features[:16].eval()
+        for p in vgg.parameters():
+            p.requires_grad_(False)
+        self.vgg_slices = vgg
+        self.register_buffer("vgg_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("vgg_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def _perceptual(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        p = (pred.clamp(0.0, 1.0) - self.vgg_mean) / self.vgg_std
+        t = (target - self.vgg_mean) / self.vgg_std
+        loss = 0.0
+        for idx, layer in enumerate(self.vgg_slices):
+            p = layer(p)
+            with torch.no_grad():
+                t = layer(t)
+            if idx in (3, 8, 15):
+                loss = loss + F.l1_loss(p, t)
+        return loss / 3.0
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor, raw: torch.Tensor, aux: dict = None):
+        pred_f = pred.float()
+        tgt_f = target.float()
+        raw_f = raw.float()
+        err = pred_f - tgt_f
+
+        l_log = (err.square().mean((1, 2, 3)) + 1e-4).log().mean()
+        l_charb = torch.sqrt(err.square() + 1e-6).mean()
+        total = self.w_log_mse * l_log + self.w_charb * l_charb
+
+        pred_c = pred_f.clamp(0.0, 1.0)
+        if self.w_ssim5 > 0.0:
+            total = total + self.w_ssim5 * (1.0 - local_ssim_5(pred_c, tgt_f))
+        if self.w_ssim11 > 0.0:
+            total = total + self.w_ssim11 * (1.0 - self.ssim11(pred_c, tgt_f))
+        if self.w_edge > 0.0:
+            total = total + self.w_edge * trusted_edge_loss(pred_f, tgt_f, raw_f)
+
+        if self.w_amp > 0.0 or self.w_phase > 0.0:
+            l_amp, l_phase = fourier_amp_phase_loss(pred_f, tgt_f)
+            total = total + self.w_amp * l_amp + self.w_phase * l_phase
+
+        if aux is not None:
+            if self.w_j1 > 0.0 and aux.get("j1") is not None:
+                j1 = aux["j1"].float()
+                total = total + self.w_j1 * F.l1_loss(j1, tgt_f)
+            if self.w_op_tv > 0.0:
+                op_tv = operator_iso_depth_tv(aux)
+                if torch.is_tensor(op_tv):
+                    total = total + self.w_op_tv * op_tv.to(total.device)
+
+        if self.w_perc > 0.0 and self.vgg_slices is not None:
+            total = total + self.w_perc * self._perceptual(pred_f, tgt_f)
+
+        return total
