@@ -10,6 +10,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from src.fft_ops import irfft2_ortho, rfft2_ortho
+
 
 def resize(features: torch.Tensor, size) -> torch.Tensor:
     if features.shape[-2:] == tuple(size):
@@ -126,11 +128,11 @@ class CoarseFFTBlock(nn.Module):
         h, w = x.shape[-2:]
         with torch.autocast(device_type=x.device.type, enabled=False):
             xf = x.float()
-            freq = torch.fft.rfft2(xf, norm="ortho")
-            spec = torch.cat((freq.real, freq.imag), dim=1)
+            fr, fi = rfft2_ortho(xf)
+            spec = torch.cat((fr, fi), dim=1)
             spec = self.spec_mlp(spec)
             re, im = spec.chunk(2, dim=1)
-            out = torch.fft.irfft2(torch.complex(re, im), s=(h, w), norm="ortho")
+            out = irfft2_ortho(re, im, h, w)
         return x + self.gamma.to(x.dtype) * out.to(x.dtype)
 
 

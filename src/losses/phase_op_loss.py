@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from src.fft_ops import rfft2_ortho
+
 
 def local_ssim_5(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     pred_mean = F.avg_pool2d(prediction, 5, stride=1)
@@ -57,13 +59,13 @@ def trusted_edge_loss(prediction: torch.Tensor, target: torch.Tensor, raw: torch
 
 
 def fourier_amp_phase_loss(prediction: torch.Tensor, target: torch.Tensor):
-    pf = torch.fft.rfft2(prediction.clamp(0.0, 1.0).float(), norm="ortho")
-    tf = torch.fft.rfft2(target.float(), norm="ortho")
-    amp_p = torch.sqrt(pf.real.square() + pf.imag.square() + 1e-8)
-    amp_t = torch.sqrt(tf.real.square() + tf.imag.square() + 1e-8)
+    p_re, p_im = rfft2_ortho(prediction.clamp(0.0, 1.0).float())
+    t_re, t_im = rfft2_ortho(target.float())
+    amp_p = torch.sqrt(p_re.square() + p_im.square() + 1e-8)
+    amp_t = torch.sqrt(t_re.square() + t_im.square() + 1e-8)
     l_amp = F.l1_loss(amp_p, amp_t)
 
-    cos_sim = (pf.real * tf.real + pf.imag * tf.imag) / (amp_p * amp_t + 1e-8)
+    cos_sim = (p_re * t_re + p_im * t_im) / (amp_p * amp_t + 1e-8)
     weight = amp_t / (amp_t.mean(dim=(-2, -1), keepdim=True) + 1e-6)
     l_phase = (weight * (1.0 - cos_sim)).mean()
     return l_amp, l_phase
