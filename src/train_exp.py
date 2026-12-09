@@ -101,9 +101,12 @@ def train(args):
         "norm_film": not args.no_norm_film,
         "use_quad_tone": not args.no_quad_tone,
         "bound_ops": not args.no_bound_ops,
+        "soft_bound_ops": args.soft_bound_ops,
         "use_half_res_bridge": not args.no_half_res_bridge,
         "width_hi": args.width_hi,
         "use_micro_res": not args.no_micro_res,
+        "use_parallel_refiner": args.use_parallel_refiner,
+        "refiner_width": args.refiner_width,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -273,8 +276,11 @@ def parse_args():
     p.add_argument("--no-norm-film", action="store_true")
     p.add_argument("--no-quad-tone", action="store_true")
     p.add_argument("--no-bound-ops", action="store_true")
+    p.add_argument("--soft-bound-ops", action="store_true")
     p.add_argument("--no-half-res-bridge", action="store_true")
     p.add_argument("--no-micro-res", action="store_true")
+    p.add_argument("--use-parallel-refiner", action="store_true")
+    p.add_argument("--refiner-width", type=int, default=32)
 
     # Loss options
     p.add_argument("--w-log-mse", type=float, default=0.5)

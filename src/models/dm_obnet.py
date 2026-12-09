@@ -228,17 +228,20 @@ class DMOBNet(nn.Module):
         use_cascade: bool = True,
         use_directional: bool = True,
         band_type: str = "atrous",
-        # V2 upgrades (default False for backwards compatibility with V1 checkpoints)
+        # V2/V3 upgrades (default False for backwards compatibility with V1 checkpoints)
         norm_film: bool = False,
         use_quad_tone: bool = False,
         bound_ops: bool = False,
+        soft_bound_ops: bool = False,
         use_half_res_bridge: bool = False,
         width_hi: int = 32,
         use_micro_res: bool = False,
+        use_parallel_refiner: bool = False,
+        refiner_width: int = 32,
     ):
         super().__init__()
-        if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0):
-            raise ValueError("width and width_hi must be divisible by 4 for GroupNorm(4, C)")
+        if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0) or (use_parallel_refiner and refiner_width % 4 != 0):
+            raise ValueError("width, width_hi, and refiner_width must be divisible by 4 for GroupNorm(4, C)")
         if num_bins < 2 or num_bins % 2 != 0:
             raise ValueError("num_bins must be an even integer >= 2")
 
@@ -256,9 +259,12 @@ class DMOBNet(nn.Module):
         self.norm_film = norm_film
         self.use_quad_tone = use_quad_tone
         self.bound_ops = bound_ops
+        self.soft_bound_ops = soft_bound_ops
         self.use_half_res_bridge = use_half_res_bridge
         self.width_hi = width_hi
         self.use_micro_res = use_micro_res
+        self.use_parallel_refiner = use_parallel_refiner
+        self.refiner_width = refiner_width
 
         if use_dual_manifold:
             self.guidance = DualOpticalGuidance()
@@ -341,6 +347,16 @@ class DMOBNet(nn.Module):
             nn.init.zeros_(self.micro_head.weight)
             nn.init.zeros_(self.micro_head.bias)
 
+        if use_parallel_refiner:
+            self.refiner_fuse = nn.Conv2d(12 + width, refiner_width, 1)
+            self.refiner_blocks = nn.ModuleList([
+                WaterConvBlock(refiner_width, 1, use_water_film, film_dim=width, bound_film=norm_film),
+                WaterConvBlock(refiner_width, 2, use_water_film, film_dim=width, bound_film=norm_film),
+            ])
+            self.refiner_head = nn.Conv2d(refiner_width, 12, 1)
+            nn.init.zeros_(self.refiner_head.weight)
+            nn.init.zeros_(self.refiner_head.bias)
+
         self._xy_cache = {}
 
     def _get_xy_grid(self, batch: int, h: int, w: int, device, dtype) -> torch.Tensor:
@@ -417,10 +433,15 @@ class DMOBNet(nn.Module):
             delta_mat = self.max_affine_delta * aff[:, :9].tanh().unflatten(1, (3, 3))
             eye3 = torch.eye(3, device=img_f.device, dtype=img_f.dtype).view(1, 3, 3, 1, 1)
             mat_a = eye3 + delta_mat
-            bias_b = aff[:, 9:12].tanh() if self.bound_ops else aff[:, 9:12]
+            if self.soft_bound_ops:
+                bias_b = 1.5 * aff[:, 9:12].tanh()
+            elif self.bound_ops:
+                bias_b = aff[:, 9:12].tanh()
+            else:
+                bias_b = aff[:, 9:12]
             j1_tilde = (mat_a * img_f[:, None]).sum(dim=2) + bias_b
             if self.use_quad_tone:
-                quad_q = aff[:, 12:15].tanh()
+                quad_q = (1.5 * aff[:, 12:15].tanh()) if self.soft_bound_ops else aff[:, 12:15].tanh()
                 j1_tilde = j1_tilde + quad_q * img_f * (1.0 - img_f)
 
         # Stage 2
@@ -461,7 +482,9 @@ class DMOBNet(nn.Module):
                 mats_coarse = s2_f[:, 3 : 3 + 9 * n_bands]
                 gates = 2.0 * torch.sigmoid(resize(s2_f[:, 3 + 9 * n_bands :], (h, w)))
 
-            if self.bound_ops:
+            if self.soft_bound_ops:
+                delta_c2 = 1.0 * delta_c2.tanh()
+            elif self.bound_ops:
                 delta_c2 = 0.5 * delta_c2.tanh()
 
             detail = torch.zeros_like(img_f)
@@ -474,6 +497,14 @@ class DMOBNet(nn.Module):
             if self.use_micro_res:
                 micro = F.pixel_shuffle(raw_micro.float(), upscale)
                 out = out + 0.25 * micro.tanh()
+
+        if self.use_parallel_refiner:
+            packed_ref = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
+            ref_in = torch.cat((2.0 * packed_ref - 1.0, resize(feat_s2, packed_ref.shape[-2:])), dim=1)
+            ref_feat = self._run_blocks(self.refiner_blocks, self.refiner_fuse(ref_in), w_emb)
+            raw_ref = self.refiner_head(ref_feat)
+            with torch.autocast(device_type=image.device.type, enabled=False):
+                out = out + 0.5 * F.pixel_shuffle(raw_ref.float(), 2).tanh()
 
         if return_aux:
             aux = {
