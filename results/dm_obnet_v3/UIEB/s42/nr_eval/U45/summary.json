@@ -1,0 +1,10 @@
+{
+  "dataset": "U45",
+  "count": 45,
+  "checkpoint": "runs/dm_obnet_v3/UIEB/s42/best.pt",
+  "mean": {
+    "uciqe": 0.3662654602787093,
+    "uiqm": 3.4899228750958677,
+    "entropy": 7.608500846824858
+  }
+}

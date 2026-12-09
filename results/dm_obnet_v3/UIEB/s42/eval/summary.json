@@ -1,0 +1,49 @@
+{
+  "dataset": "UIEB",
+  "checkpoint_path": "runs/dm_obnet_v3/UIEB/s42/best.pt",
+  "checkpoint_sha256": "007a3de309c42a5a7873fa2df6241806533dd25477639f07784ed4db559ba929",
+  "test_manifest_sha256": "2c777681797b3bb9da34dc2197e3ffab4838f6597d41b7f0544411c9a1dfc534",
+  "test_count": 89,
+  "best_epoch": 82,
+  "val_psnr": 24.61321558577291,
+  "selected_source": "ema",
+  "model_kwargs": {
+    "width": 64,
+    "num_bins": 8,
+    "max_affine_delta": 2.0,
+    "max_band_gain": 2.0,
+    "use_dual_manifold": true,
+    "use_water_film": true,
+    "use_coarse_fft": true,
+    "use_cascade": true,
+    "use_directional": true,
+    "band_type": "atrous",
+    "norm_film": false,
+    "use_quad_tone": true,
+    "bound_ops": false,
+    "soft_bound_ops": true,
+    "use_half_res_bridge": false,
+    "width_hi": 32,
+    "use_micro_res": false,
+    "use_parallel_refiner": true,
+    "refiner_width": 32
+  },
+  "efficiency": {
+    "params": 474357,
+    "params_M": 0.4744,
+    "macs": 700343872.0,
+    "gmacs": 0.7003,
+    "runtime_s_per_img": 0.01198
+  },
+  "mean": {
+    "psnr": 24.896189794239316,
+    "ssim": 0.9202762949332762,
+    "mse": 405.7917518981589,
+    "uciqe": 0.3560846085705225,
+    "uiqm": 3.5664284059536318,
+    "lpips_vgg": 0.10996441697973884,
+    "deltae00": 7.47736339488726,
+    "entropy": 7.495191085987347
+  },
+  "per_image_sha256": "47b47cfc581671dd8a29b33bbfb0b3e0ab682776bb970c4d544e6c90f3536087"
+}

@@ -1,0 +1,10 @@
+{
+  "dataset": "EUVP",
+  "count": 330,
+  "checkpoint": "runs/dm_obnet_v3/UIEB/s42/best.pt",
+  "mean": {
+    "uciqe": 0.3354314262972651,
+    "uiqm": 3.4310864795042852,
+    "entropy": 7.345047004464325
+  }
+}
