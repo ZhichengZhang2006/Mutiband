@@ -9,27 +9,28 @@ _BASIS_CACHE = {}
 def _get_dft_basis(h: int, w: int, device: torch.device, dtype: torch.dtype):
     key = (h, w, device, dtype)
     if key not in _BASIS_CACHE:
-        nh = torch.arange(h, device=device, dtype=torch.float32)
-        kh = torch.arange(h, device=device, dtype=torch.float32)
-        angle_h = (2.0 * math.pi / h) * torch.outer(kh, nh)
-        scale_h = 1.0 / math.sqrt(h)
-        ch = (torch.cos(angle_h) * scale_h).to(dtype)
-        sh = (torch.sin(angle_h) * scale_h).to(dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            nh = torch.arange(h, device=device, dtype=torch.float32)
+            kh = torch.arange(h, device=device, dtype=torch.float32)
+            angle_h = (2.0 * math.pi / h) * torch.outer(kh, nh)
+            scale_h = 1.0 / math.sqrt(h)
+            ch = (torch.cos(angle_h) * scale_h).to(dtype).clone()
+            sh = (torch.sin(angle_h) * scale_h).to(dtype).clone()
 
-        kw_len = w // 2 + 1
-        nw = torch.arange(w, device=device, dtype=torch.float32)
-        kw = torch.arange(kw_len, device=device, dtype=torch.float32)
-        angle_w = (2.0 * math.pi / w) * torch.outer(nw, kw)
-        scale_w = 1.0 / math.sqrt(w)
-        cw = (torch.cos(angle_w) * scale_w).to(dtype)
-        sw = (torch.sin(angle_w) * scale_w).to(dtype)
+            kw_len = w // 2 + 1
+            nw = torch.arange(w, device=device, dtype=torch.float32)
+            kw = torch.arange(kw_len, device=device, dtype=torch.float32)
+            angle_w = (2.0 * math.pi / w) * torch.outer(nw, kw)
+            scale_w = 1.0 / math.sqrt(w)
+            cw = (torch.cos(angle_w) * scale_w).to(dtype).clone()
+            sw = (torch.sin(angle_w) * scale_w).to(dtype).clone()
 
-        weights = torch.full((kw_len,), 2.0, device=device, dtype=dtype)
-        weights[0] = 1.0
-        if w % 2 == 0:
-            weights[-1] = 1.0
+            weights = torch.full((kw_len,), 2.0, device=device, dtype=dtype)
+            weights[0] = 1.0
+            if w % 2 == 0:
+                weights[-1] = 1.0
 
-        _BASIS_CACHE[key] = (ch, sh, cw, sw, weights)
+            _BASIS_CACHE[key] = (ch, sh, cw, sw, weights)
     return _BASIS_CACHE[key]
 
 

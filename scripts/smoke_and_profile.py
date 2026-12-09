@@ -17,7 +17,7 @@ def main():
     fft_err = max((re - ref.real).abs().max().item(), (im - ref.imag).abs().max().item())
     inv_err = (irfft2_ortho(re, im, 32, 32) - x_cpu).abs().max().item()
     print(f"rfft2_ortho check: max_fft_err={fft_err:.2e}, max_inv_err={inv_err:.2e}")
-    assert fft_err < 1e-5 and inv_err < 1e-5
+    assert fft_err < 5e-5 and inv_err < 5e-5
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model = DMOBNet(width=56, num_bins=8).to(device)

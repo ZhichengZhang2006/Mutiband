@@ -288,10 +288,11 @@ class DMOBNet(nn.Module):
     def _get_xy_grid(self, batch: int, h: int, w: int, device, dtype) -> torch.Tensor:
         key = (h, w, device, dtype)
         if key not in self._xy_cache:
-            yy = (torch.arange(h, device=device, dtype=dtype) + 0.5) / h * 2.0 - 1.0
-            xx = (torch.arange(w, device=device, dtype=dtype) + 0.5) / w * 2.0 - 1.0
-            gy, gx = torch.meshgrid(yy, xx, indexing="ij")
-            self._xy_cache[key] = torch.stack((gx, gy), dim=-1)[None, None]  # (1, 1, H, W, 2)
+            with torch.inference_mode(False), torch.no_grad():
+                yy = (torch.arange(h, device=device, dtype=dtype) + 0.5) / h * 2.0 - 1.0
+                xx = (torch.arange(w, device=device, dtype=dtype) + 0.5) / w * 2.0 - 1.0
+                gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+                self._xy_cache[key] = torch.stack((gx, gy), dim=-1)[None, None].clone()  # (1, 1, H, W, 2)
         return self._xy_cache[key].expand(batch, -1, -1, -1, -1)
 
     def _slice_bilateral(self, grid_5d: torch.Tensor, guidance: torch.Tensor) -> torch.Tensor:

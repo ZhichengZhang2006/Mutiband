@@ -1,5 +1,6 @@
 """Exact evaluation metrics (matching baseline_a0/metrics_local.py) and efficiency profiling."""
 
+import copy
 import time
 import numpy as np
 import torch
@@ -81,7 +82,7 @@ def load_lpips(device: torch.device):
     return pyiqa.create_metric("lpips-vgg", device=device).eval()
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def profile_model(model: torch.nn.Module, device: torch.device, size: int = 256) -> dict:
     model.eval()
     params = sum(p.numel() for p in model.parameters())
@@ -90,7 +91,7 @@ def profile_model(model: torch.nn.Module, device: torch.device, size: int = 256)
     try:
         from thop import profile
 
-        macs_val, _ = profile(model, inputs=(x,), verbose=False)
+        macs_val, _ = profile(copy.deepcopy(model), inputs=(x,), verbose=False)
         macs = float(macs_val)
     except Exception:
         macs = None
