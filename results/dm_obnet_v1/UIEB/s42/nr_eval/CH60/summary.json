@@ -1,0 +1,10 @@
+{
+  "dataset": "CH60",
+  "count": 60,
+  "checkpoint": "runs/dm_obnet_v1/UIEB/s42/best.pt",
+  "mean": {
+    "uciqe": 0.3314399079322984,
+    "uiqm": 3.68786154629043,
+    "entropy": 7.340801164177209
+  }
+}

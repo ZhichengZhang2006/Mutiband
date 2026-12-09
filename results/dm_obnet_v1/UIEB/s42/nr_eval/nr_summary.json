@@ -1,0 +1,32 @@
+{
+  "U45": {
+    "dataset": "U45",
+    "count": 45,
+    "checkpoint": "runs/dm_obnet_v1/UIEB/s42/best.pt",
+    "mean": {
+      "uciqe": 0.36737346070785204,
+      "uiqm": 3.506181609564198,
+      "entropy": 7.616430787745192
+    }
+  },
+  "CH60": {
+    "dataset": "CH60",
+    "count": 60,
+    "checkpoint": "runs/dm_obnet_v1/UIEB/s42/best.pt",
+    "mean": {
+      "uciqe": 0.3314399079322984,
+      "uiqm": 3.68786154629043,
+      "entropy": 7.340801164177209
+    }
+  },
+  "EUVP": {
+    "dataset": "EUVP",
+    "count": 330,
+    "checkpoint": "runs/dm_obnet_v1/UIEB/s42/best.pt",
+    "mean": {
+      "uciqe": 0.3400961915246186,
+      "uiqm": 3.4534730923603534,
+      "entropy": 7.3674219198766515
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "dataset": "UIEB",
+  "checkpoint_path": "runs/dm_obnet_v1/UIEB/s42/best.pt",
+  "checkpoint_sha256": "b4858cde60040f79456ed8de2348b1bab1f70c1298eb5ba698d7d9af55f4d7e9",
+  "test_manifest_sha256": "2c777681797b3bb9da34dc2197e3ffab4838f6597d41b7f0544411c9a1dfc534",
+  "test_count": 89,
+  "best_epoch": 87,
+  "val_psnr": 24.498798156052494,
+  "selected_source": "ema",
+  "model_kwargs": {
+    "width": 56,
+    "num_bins": 8,
+    "max_affine_delta": 2.0,
+    "max_band_gain": 2.0,
+    "use_dual_manifold": true,
+    "use_water_film": true,
+    "use_coarse_fft": true,
+    "use_cascade": true,
+    "use_directional": true,
+    "band_type": "atrous"
+  },
+  "efficiency": {
+    "params": 357529,
+    "params_M": 0.3575,
+    "macs": 486257528.0,
+    "gmacs": 0.4863,
+    "runtime_s_per_img": 0.008988
+  },
+  "mean": {
+    "psnr": 24.6835133914417,
+    "ssim": 0.9214516817853692,
+    "mse": 416.7245853699987,
+    "uciqe": 0.3560827613729448,
+    "uiqm": 3.582149007003845,
+    "lpips_vgg": 0.10848918048602142,
+    "deltae00": 7.666487358929066,
+    "entropy": 7.492796747697806
+  },
+  "per_image_sha256": "477a20787ce1a8d797bab3d630b031388cd28300eca4f65c05717068c5f8d2f9"
+}
