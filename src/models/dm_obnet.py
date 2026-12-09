@@ -441,6 +441,7 @@ class DMOBNet(nn.Module):
             upscale = 4
 
         raw_s2 = self.s2_head(feat_s2_out)
+        raw_micro = self.micro_head(feat_s2_out) if self.use_micro_res else None
         bands = self.basis(s2_img)
         n_bands = self.basis.n_bands
 
@@ -471,7 +472,7 @@ class DMOBNet(nn.Module):
 
             out = j1_tilde + delta_c2 + detail
             if self.use_micro_res:
-                micro = F.pixel_shuffle(self.micro_head(feat_s2_out).float(), upscale)
+                micro = F.pixel_shuffle(raw_micro.float(), upscale)
                 out = out + 0.25 * micro.tanh()
 
         if return_aux:
