@@ -24,7 +24,7 @@ COMMON_ARGS=(
   --cutmix-prob 0.0
   --w-log-mse 1.0
   --log-eps 2e-4
-  --w-mse 12.0
+  --w-mse 15.0
   --w-charb 2.0
   --w-ssim5 1.5
   --w-ssim11 1.5
@@ -56,7 +56,7 @@ echo "=== START V4 EUVP-s ==="
 echo "=== DONE V4 EUVP-s ==="
 
 echo "=== START V4 EUVP-d ==="
-"$PY" -u -m src.train_exp --dataset EUVP-d --epochs 140 --batch-size 16 --lr 1.5e-3 "${COMMON_ARGS[@]}"
+"$PY" -u -m src.train_exp --dataset EUVP-d --epochs 100 --batch-size 16 --lr 1.5e-3 "${COMMON_ARGS[@]}"
 echo "=== DONE V4 EUVP-d ==="
 
 echo "=== START V4 LSUI ==="
