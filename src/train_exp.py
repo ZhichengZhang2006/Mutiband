@@ -1,4 +1,4 @@
-"""Training script for DM-OBNet and ablation variants."""
+"""Training script for DM-OBNet (V1/V2) and ablation variants."""
 
 import argparse
 import copy
@@ -48,9 +48,27 @@ def update_ema(ema_model: torch.nn.Module, raw_model: torch.nn.Module, decay: fl
         p_ema.data.lerp_(p_raw.data, 1.0 - decay)
 
 
+def apply_paired_cutmix(raw: torch.Tensor, tgt: torch.Tensor, rng: np.random.Generator):
+    """Swaps an identical random rectangular patch (10%-35% area) between shifted batch pairs."""
+    b, _, h, w = raw.shape
+    if b < 2:
+        return raw, tgt
+    area_frac = float(rng.uniform(0.10, 0.35))
+    aspect = float(rng.uniform(0.5, 2.0))
+    patch_h = max(8, min(h - 1, int(round(math.sqrt(area_frac * h * w * aspect)))))
+    patch_w = max(8, min(w - 1, int(round(area_frac * h * w / max(patch_h, 1)))))
+    y1 = int(rng.integers(0, h - patch_h + 1))
+    x1 = int(rng.integers(0, w - patch_w + 1))
+    perm = torch.roll(torch.arange(b, device=raw.device), shifts=1)
+    raw_out = raw.clone()
+    tgt_out = tgt.clone()
+    raw_out[:, :, y1 : y1 + patch_h, x1 : x1 + patch_w] = raw[perm, :, y1 : y1 + patch_h, x1 : x1 + patch_w]
+    tgt_out[:, :, y1 : y1 + patch_h, x1 : x1 + patch_w] = tgt[perm, :, y1 : y1 + patch_h, x1 : x1 + patch_w]
+    return raw_out, tgt_out
+
+
 def build_lr_lambda(epochs: int, warmup_epochs: int, min_ratio: float):
     def lr_fn(epoch_idx: int):
-        # epoch_idx starts at 0
         if warmup_epochs > 0 and epoch_idx < warmup_epochs:
             return float(epoch_idx + 1) / float(warmup_epochs)
         progress = (epoch_idx - warmup_epochs) / max(1, epochs - warmup_epochs)
@@ -80,6 +98,12 @@ def train(args):
         "use_cascade": not args.no_cascade,
         "use_directional": not args.no_directional,
         "band_type": args.band_type,
+        "norm_film": not args.no_norm_film,
+        "use_quad_tone": not args.no_quad_tone,
+        "bound_ops": not args.no_bound_ops,
+        "use_half_res_bridge": not args.no_half_res_bridge,
+        "width_hi": args.width_hi,
+        "use_micro_res": not args.no_micro_res,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -91,6 +115,8 @@ def train(args):
 
     criterion = PhaseOperatorLoss(
         w_log_mse=args.w_log_mse,
+        log_eps=args.log_eps,
+        w_mse=args.w_mse,
         w_charb=args.w_charb,
         w_ssim5=args.w_ssim5,
         w_ssim11=args.w_ssim11,
@@ -124,9 +150,11 @@ def train(args):
 
     n_train = len(train_data)
     steps_per_epoch = math.ceil(n_train / args.batch_size)
+    cutmix_stop_epoch = int(0.8 * args.epochs)
     if args.smoke:
         args.epochs = 1
         steps_per_epoch = min(steps_per_epoch, 4)
+        cutmix_stop_epoch = 1
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -140,6 +168,9 @@ def train(args):
             if len(batch_idx) == 0:
                 continue
             raw, tgt = train_data.batch(batch_idx, device, rng=rng, aug=args.aug)
+            if args.cutmix_prob > 0.0 and epoch <= cutmix_stop_epoch and rng.random() < args.cutmix_prob:
+                raw, tgt = apply_paired_cutmix(raw, tgt, rng)
+
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 pred, aux = model(raw, return_aux=True)
@@ -213,7 +244,7 @@ def train(args):
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp-name", default="dm_obnet_v1")
+    p.add_argument("--exp-name", default="dm_obnet_v2")
     p.add_argument("--dataset", required=True, choices=("UIEB", "LSUI", "UFO", "EUVP-s", "EUVP-d"))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--epochs", type=int, default=200)
@@ -225,9 +256,11 @@ def parse_args():
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--aug", action="store_true", default=True)
     p.add_argument("--no-aug", dest="aug", action="store_false")
+    p.add_argument("--cutmix-prob", type=float, default=0.30)
 
     # Model options
-    p.add_argument("--width", type=int, default=56)
+    p.add_argument("--width", type=int, default=60)
+    p.add_argument("--width-hi", type=int, default=32)
     p.add_argument("--num-bins", type=int, default=8)
     p.add_argument("--max-affine-delta", type=float, default=2.0)
     p.add_argument("--max-band-gain", type=float, default=2.0)
@@ -237,18 +270,25 @@ def parse_args():
     p.add_argument("--no-cascade", action="store_true")
     p.add_argument("--no-directional", action="store_true")
     p.add_argument("--band-type", default="atrous", choices=("atrous", "pool"))
+    p.add_argument("--no-norm-film", action="store_true")
+    p.add_argument("--no-quad-tone", action="store_true")
+    p.add_argument("--no-bound-ops", action="store_true")
+    p.add_argument("--no-half-res-bridge", action="store_true")
+    p.add_argument("--no-micro-res", action="store_true")
 
     # Loss options
-    p.add_argument("--w-log-mse", type=float, default=1.0)
+    p.add_argument("--w-log-mse", type=float, default=0.5)
+    p.add_argument("--log-eps", type=float, default=1e-3)
+    p.add_argument("--w-mse", type=float, default=10.0)
     p.add_argument("--w-charb", type=float, default=2.0)
-    p.add_argument("--w-ssim5", type=float, default=0.4)
-    p.add_argument("--w-ssim11", type=float, default=0.4)
+    p.add_argument("--w-ssim5", type=float, default=0.8)
+    p.add_argument("--w-ssim11", type=float, default=1.2)
     p.add_argument("--w-edge", type=float, default=1.0)
-    p.add_argument("--w-amp", type=float, default=0.05)
-    p.add_argument("--w-phase", type=float, default=0.05)
-    p.add_argument("--w-j1", type=float, default=0.15)
-    p.add_argument("--w-op-tv", type=float, default=0.01)
-    p.add_argument("--w-perc", type=float, default=0.0)
+    p.add_argument("--w-amp", type=float, default=0.08)
+    p.add_argument("--w-phase", type=float, default=0.08)
+    p.add_argument("--w-j1", type=float, default=0.20)
+    p.add_argument("--w-op-tv", type=float, default=0.015)
+    p.add_argument("--w-perc", type=float, default=0.05)
 
     # Paths & flags
     p.add_argument("--cache-root", type=Path, default=Path("cache"))

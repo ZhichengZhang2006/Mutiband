@@ -54,7 +54,7 @@ def evaluate_nr(
         for p in paths:
             with Image.open(p) as im:
                 rgb = ImageOps.exif_transpose(im).convert("RGB").resize((256, 256), Image.Resampling.BILINEAR)
-            arr = np.asarray(rgb, dtype=np.uint8)
+            arr = np.array(rgb, dtype=np.uint8, copy=True)
             raw = torch.from_numpy(arr).permute(2, 0, 1)[None].to(device).float().div_(255.0)
             pred = model(raw).float().clamp(0.0, 1.0)
             img_np = pred[0].permute(1, 2, 0).cpu().numpy()

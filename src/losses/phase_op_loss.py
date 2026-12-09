@@ -90,19 +90,23 @@ def operator_iso_depth_tv(aux: dict) -> torch.Tensor:
 class PhaseOperatorLoss(nn.Module):
     def __init__(
         self,
-        w_log_mse: float = 1.0,
+        w_log_mse: float = 0.5,
+        log_eps: float = 1e-3,
+        w_mse: float = 10.0,
         w_charb: float = 2.0,
-        w_ssim5: float = 0.4,
-        w_ssim11: float = 0.4,
+        w_ssim5: float = 0.8,
+        w_ssim11: float = 1.2,
         w_edge: float = 1.0,
-        w_amp: float = 0.05,
-        w_phase: float = 0.05,
-        w_j1: float = 0.15,
-        w_op_tv: float = 0.01,
-        w_perc: float = 0.0,
+        w_amp: float = 0.08,
+        w_phase: float = 0.08,
+        w_j1: float = 0.20,
+        w_op_tv: float = 0.015,
+        w_perc: float = 0.05,
     ):
         super().__init__()
         self.w_log_mse = w_log_mse
+        self.log_eps = log_eps
+        self.w_mse = w_mse
         self.w_charb = w_charb
         self.w_ssim5 = w_ssim5
         self.w_ssim11 = w_ssim11
@@ -118,9 +122,9 @@ class PhaseOperatorLoss(nn.Module):
             self._init_vgg()
 
     def _init_vgg(self):
-        from torchvision.models import vgg16
+        from torchvision.models import VGG16_Weights, vgg16
 
-        vgg = vgg16(weights="IMAGENET1K_V1").features[:16].eval()
+        vgg = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features[:16].eval()
         for p in vgg.parameters():
             p.requires_grad_(False)
         self.vgg_slices = vgg
@@ -145,9 +149,10 @@ class PhaseOperatorLoss(nn.Module):
         raw_f = raw.float()
         err = pred_f - tgt_f
 
-        l_log = (err.square().mean((1, 2, 3)) + 1e-4).log().mean()
+        l_log = (err.square().mean((1, 2, 3)) + self.log_eps).log().mean()
+        l_mse = err.square().mean()
         l_charb = torch.sqrt(err.square() + 1e-6).mean()
-        total = self.w_log_mse * l_log + self.w_charb * l_charb
+        total = self.w_log_mse * l_log + self.w_mse * l_mse + self.w_charb * l_charb
 
         pred_c = pred_f.clamp(0.0, 1.0)
         if self.w_ssim5 > 0.0:
