@@ -1,0 +1,49 @@
+{
+  "dataset": "EUVP-s",
+  "checkpoint_path": "runs/dm_obnet_v3/EUVP-s/s42/best.pt",
+  "checkpoint_sha256": "1d8b069787f09a2edf644a197b5daa78d0205412dc08f49edd2ac27ae2c9f674",
+  "test_manifest_sha256": "9fb94df0b0e9f40746153dfc9506f52336cb70bf2146ab3d25155c634d4f8b6c",
+  "test_count": 219,
+  "best_epoch": 154,
+  "val_psnr": 29.648528632767704,
+  "selected_source": "raw",
+  "model_kwargs": {
+    "width": 64,
+    "num_bins": 8,
+    "max_affine_delta": 2.0,
+    "max_band_gain": 2.0,
+    "use_dual_manifold": true,
+    "use_water_film": true,
+    "use_coarse_fft": true,
+    "use_cascade": true,
+    "use_directional": true,
+    "band_type": "atrous",
+    "norm_film": false,
+    "use_quad_tone": true,
+    "bound_ops": false,
+    "soft_bound_ops": true,
+    "use_half_res_bridge": false,
+    "width_hi": 32,
+    "use_micro_res": false,
+    "use_parallel_refiner": true,
+    "refiner_width": 32
+  },
+  "efficiency": {
+    "params": 474357,
+    "params_M": 0.4744,
+    "macs": 700343872.0,
+    "gmacs": 0.7003,
+    "runtime_s_per_img": 0.012172
+  },
+  "mean": {
+    "psnr": 29.369018157016985,
+    "ssim": 0.9079316609526333,
+    "mse": 89.4059708792108,
+    "uciqe": 0.3381674546536226,
+    "uiqm": 3.3983579622279203,
+    "lpips_vgg": 0.16409810074524248,
+    "deltae00": 3.7881329206571186,
+    "entropy": 7.187893640218604
+  },
+  "per_image_sha256": "76dea9f52ac1484ba79d8243e23cf856b2efa8d69892f3bec422b442d75f079a"
+}
