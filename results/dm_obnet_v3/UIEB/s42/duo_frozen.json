@@ -1,0 +1,21 @@
+{
+  "checkpoint": "runs/dm_obnet_v3/UIEB/s42/best.pt",
+  "weights": "/home/user/orm_joint_v4_20261203/detector_resources/v8n_raw.pt",
+  "images": 1001,
+  "raw_encoded": {
+    "precision": 0.8408650214821359,
+    "recall": 0.7454053858089604,
+    "map50": 0.8342391236554275,
+    "map50_95": 0.6314196441706645,
+    "coco_map50_95": 0.6230637971295372,
+    "coco_map50": 0.8263487159043541
+  },
+  "enhanced": {
+    "precision": 0.8047435085819977,
+    "recall": 0.6203096886886799,
+    "map50": 0.7214436098134414,
+    "map50_95": 0.5135572196620876,
+    "coco_map50_95": 0.49953583150560654,
+    "coco_map50": 0.7062382469108691
+  }
+}
