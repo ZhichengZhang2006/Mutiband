@@ -1,0 +1,37 @@
+{
+  "dataset": "UFO",
+  "seed": 42,
+  "epochs": 64,
+  "stage_epoch": 54,
+  "cumulative_best_epoch": 54,
+  "val_psnr": 28.235817736427254,
+  "checkpoint_path": "runs/UFO/s42/initial/best.pt",
+  "checkpoint_sha256": "1b82a4c1b8e7dbf7c81e2bb0d085836adc9105a6479b2d6b86f4a0d46924c0a8",
+  "test_manifest_sha256": "589b013ba68f5e0f9a17385fa256906964e3cabb2acb2b3d93a32cb33e23c006",
+  "test_count": 120,
+  "smoke": false,
+  "mean": {
+    "psnr": 28.138851813709586,
+    "ssim": 0.8706103950738907,
+    "uciqe": 0.34957162501162925,
+    "uiqm": 3.3739151706224626,
+    "lpips_vgg": 0.18855881293614704
+  },
+  "per_image_sha256": "5a5e4b62abdb09c74afa01cd8b0681955ccab335ee31914fec6d6ec677a84729",
+  "lpips": {
+    "id": "pyiqa:lpips-vgg",
+    "version": "0.1.15.post2",
+    "lpips_version": "0.1",
+    "weights_sha256": {
+      "vgg16-397923af.pth": "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0",
+      "LPIPS_v0.1_vgg-a78928a0.pth": "a78928a0af1e5f0fcb1f3b9e8f8c3a2a5a3de244d830ad5c1feddc79b8432868"
+    }
+  },
+  "protocol": {
+    "prediction": "256x256 Pillow bilinear, RGB FP32, clamp [0,1], no quantization",
+    "ssim": "Gaussian11 sigma 1.5, population covariance",
+    "uciqe": "historical normalized Lab",
+    "uiqm": "historical RGB Block10",
+    "aggregation": "mean of per-image scores"
+  }
+}

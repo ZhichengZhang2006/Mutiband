@@ -1,0 +1,11 @@
+{
+  "dataset": "EUVP-s",
+  "seed": 42,
+  "epochs": 64,
+  "stage_epoch": 64,
+  "cumulative_best_epoch": 64,
+  "val_psnr": 29.109014756088957,
+  "checkpoint_path": "runs/EUVP-s/s42/initial/best.pt",
+  "checkpoint_sha256": "b2ff2d41a1f29c3a50f8f57164a7d72bd640f0ed847f9c872f8b3bc6c723edd4",
+  "test_manifest_sha256": "9fb94df0b0e9f40746153dfc9506f52336cb70bf2146ab3d25155c634d4f8b6c"
+}

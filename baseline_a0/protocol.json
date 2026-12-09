@@ -1,0 +1,25 @@
+{
+  "label": "orm-v2-a0-matched-reproduction",
+  "variant": "A0",
+  "seeds": [42],
+  "datasets": {
+    "UIEB": {"counts": [711, 89, 89], "epochs": [96]},
+    "LSUI": {"counts": [3390, 425, 428], "epochs": [96]},
+    "UFO": {"counts": [1196, 298, 120], "epochs": [64]},
+    "EUVP-s": {"counts": [1744, 218, 219], "epochs": [64]},
+    "EUVP-d": {"counts": [4415, 550, 555], "epochs": [64]}
+  },
+  "training": {
+    "mode": "real",
+    "size": 256,
+    "batch": 8,
+    "initial_epochs": 64,
+    "initial_lr": 0.001,
+    "extension_epochs": 32,
+    "extension_lr": 0.00008,
+    "scheduler": "CosineAnnealingLR per epoch, eta_min=0.00004",
+    "initialization": "fresh seeded A0 per dataset, extensions start from same-run last.pt with a fresh optimizer",
+    "selection": "highest validation PSNR across all stages, first stage wins exact ties"
+  },
+  "metrics": ["psnr", "ssim", "uciqe", "uiqm", "lpips_vgg"]
+}

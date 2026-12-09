@@ -1,0 +1,37 @@
+{
+  "dataset": "LSUI",
+  "seed": 42,
+  "epochs": 96,
+  "stage_epoch": 25,
+  "cumulative_best_epoch": 89,
+  "val_psnr": 29.70401355519014,
+  "checkpoint_path": "runs/LSUI/s42/extend_96/best.pt",
+  "checkpoint_sha256": "a9a147740c362e84275f4d1f293d9abf0948e4ce4d354bfbfd4c3dec169916cc",
+  "test_manifest_sha256": "e6139ad7866b1d1d6dc47110f5752ddafa0e5ee305333afcd5d6ec2338d33ee5",
+  "test_count": 428,
+  "smoke": false,
+  "mean": {
+    "psnr": 29.41229845728488,
+    "ssim": 0.9238051357113313,
+    "uciqe": 0.3349110967922643,
+    "uiqm": 3.4258934848350666,
+    "lpips_vgg": 0.13469047780871113
+  },
+  "per_image_sha256": "949cf335ac3fb302d8694bed27148b5b6c26e845574f99fed353989ac9e85e07",
+  "lpips": {
+    "id": "pyiqa:lpips-vgg",
+    "version": "0.1.15.post2",
+    "lpips_version": "0.1",
+    "weights_sha256": {
+      "vgg16-397923af.pth": "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0",
+      "LPIPS_v0.1_vgg-a78928a0.pth": "a78928a0af1e5f0fcb1f3b9e8f8c3a2a5a3de244d830ad5c1feddc79b8432868"
+    }
+  },
+  "protocol": {
+    "prediction": "256x256 Pillow bilinear, RGB FP32, clamp [0,1], no quantization",
+    "ssim": "Gaussian11 sigma 1.5, population covariance",
+    "uciqe": "historical normalized Lab",
+    "uiqm": "historical RGB Block10",
+    "aggregation": "mean of per-image scores"
+  }
+}

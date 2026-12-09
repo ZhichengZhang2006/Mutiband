@@ -1,0 +1,11 @@
+{
+  "dataset": "UFO",
+  "seed": 42,
+  "epochs": 64,
+  "stage_epoch": 54,
+  "cumulative_best_epoch": 54,
+  "val_psnr": 28.235817736427254,
+  "checkpoint_path": "runs/UFO/s42/initial/best.pt",
+  "checkpoint_sha256": "1b82a4c1b8e7dbf7c81e2bb0d085836adc9105a6479b2d6b86f4a0d46924c0a8",
+  "test_manifest_sha256": "589b013ba68f5e0f9a17385fa256906964e3cabb2acb2b3d93a32cb33e23c006"
+}

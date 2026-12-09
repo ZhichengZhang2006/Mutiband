@@ -1,0 +1,11 @@
+{
+  "dataset": "UIEB",
+  "seed": 42,
+  "epochs": 96,
+  "stage_epoch": 54,
+  "cumulative_best_epoch": 54,
+  "val_psnr": 24.04710336749473,
+  "checkpoint_path": "runs/UIEB/s42/initial/best.pt",
+  "checkpoint_sha256": "9b77df73fb1fbc193af0b9e67ecfd63193b980ed0e9f802b11c2f6fe154eb1ff",
+  "test_manifest_sha256": "2c777681797b3bb9da34dc2197e3ffab4838f6597d41b7f0544411c9a1dfc534"
+}

@@ -1,0 +1,52 @@
+{
+  "git_commit": "8326df2768f1976edc564af0d7ed58dd6adff038",
+  "environment": {
+    "python": "3.8.20 | packaged by conda-forge | (default, Sep 30 2024, 17:52:49) \n[GCC 13.3.0]",
+    "torch": "2.1.0+cu118",
+    "cuda": "11.8",
+    "gpu": "NVIDIA A100-PCIE-40GB",
+    "bf16": true
+  },
+  "sources": {
+    "data_local.py": "4486e813e7ef7da906874f9e68b06b4861438929603d1062c4727bc60485bc82",
+    "evaluate_a0.py": "e7badf39aaa2db5339a72971b5487ad513ce5afa6b25b09e34d1f67a0fcc2bf8",
+    "metrics_local.py": "89c106fb0967e48f8f9ea2a3e368c449c7ed6d835c4bb782dc51ede4625e16dd",
+    "objectives.py": "94f8d7981563d2d3f70f22bc7ef414efbfb308fb5b6dbc0f32485819fce038fd",
+    "optical_data.py": "40dd207f6ca3f3b43bb7de3cf0de38a1f46655538e41a913f5ee4f17705579a4",
+    "original_loss.py": "adb0dc40c5032a862ffbbe81719dc3d26c73b7c2ada0f78f9d5d0b8e19b8d73d",
+    "original_model.py": "89c7602f2f8f753e07d49c950dce2b4182940052c2e423dc21d3271e2bc53b35",
+    "orm_model.py": "ed604a865be21818c981e20bba226ed2aa1fcb6f31b6213870ef5583cf9703f7",
+    "run_a0.py": "d56cf70ce9bcd86e45314c5525aabac199cd14367252b5fcd15176d20bf8a379",
+    "runtime_local.py": "ff5337671ca55ffd2582011997bea20bfe734d2d97b18451875146aa5e23c27e",
+    "train_core.py": "5293026749920e159947639cad7b8d4c71bb2ebd8f1e70039e3183c93ae0dc34",
+    "train_local.py": "447e7b7de57da31e01695cc808004a4f9545e1c9c79a98b60c499f02f4c74dfc"
+  },
+  "protocol_sha256": "f057b7d403373ba4bb75ae85f56d182779bf7fc4b818b39d0061bdee787400ec",
+  "manifests": {
+    "UIEB": {
+      "train": "6505e7713efb1c2d6b8cdd75180066b3c8bff3e2d53983b0952aeb44a1f3b305",
+      "val": "06c1dad5c062a113de9d3b0f5e10d04315599f29dcb17ec52a5789b503bf9c57",
+      "test": "2c777681797b3bb9da34dc2197e3ffab4838f6597d41b7f0544411c9a1dfc534"
+    },
+    "LSUI": {
+      "train": "94791433c53eb32ea1461be493db87ea4c3a15535e633758e1506b9417682ac6",
+      "val": "96e317f60e0d0df94bc48a85be5f27d461d9b47f19faf3ad966274eebd55202d",
+      "test": "e6139ad7866b1d1d6dc47110f5752ddafa0e5ee305333afcd5d6ec2338d33ee5"
+    },
+    "UFO": {
+      "train": "c8de3c29aec692389ddfbcc50a0a550f7b27fe7cec39860f065358885a04320a",
+      "val": "71203e1378c3d54d144f6179f58283c124ef0edbd99309678fb42090b71afbfd",
+      "test": "589b013ba68f5e0f9a17385fa256906964e3cabb2acb2b3d93a32cb33e23c006"
+    },
+    "EUVP-s": {
+      "train": "207db3f5216439bd6ce727646abb035f299eeabdc5d9ce726f791f6257654501",
+      "val": "d20c5cb04cc7bfcdd47795e667ef2b4f080655a281790bc7692fb36a3e501ad5",
+      "test": "9fb94df0b0e9f40746153dfc9506f52336cb70bf2146ab3d25155c634d4f8b6c"
+    },
+    "EUVP-d": {
+      "train": "88c0ee36adff05fbd06a6c2733c8597b6424a0aaea69fa67df8738e8c6c3692a",
+      "val": "673e17a34368d222a1c37d72b642773f99b0dfdf084244214039b69d53f98540",
+      "test": "e7444fe85f366c32c9c21214319552e6c43c4a6942b5e6bb8675ee7fe2ae79ee"
+    }
+  }
+}

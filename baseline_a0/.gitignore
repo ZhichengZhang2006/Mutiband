@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.npy
+*.tar
+cache
+manifests
+logs/
+runs/
+smoke/
+results.transfer/
+*.tmp

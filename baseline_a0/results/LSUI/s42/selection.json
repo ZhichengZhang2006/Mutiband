@@ -1,0 +1,11 @@
+{
+  "dataset": "LSUI",
+  "seed": 42,
+  "epochs": 96,
+  "stage_epoch": 25,
+  "cumulative_best_epoch": 89,
+  "val_psnr": 29.70401355519014,
+  "checkpoint_path": "runs/LSUI/s42/extend_96/best.pt",
+  "checkpoint_sha256": "a9a147740c362e84275f4d1f293d9abf0948e4ce4d354bfbfd4c3dec169916cc",
+  "test_manifest_sha256": "e6139ad7866b1d1d6dc47110f5752ddafa0e5ee305333afcd5d6ec2338d33ee5"
+}

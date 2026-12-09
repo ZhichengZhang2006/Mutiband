@@ -1,0 +1,12 @@
+*.zip
+*.pt
+*.pth
+*.npy
+*.log
+runs/
+smoke/
+cache/
+__pycache__/
+*.pyc
+.DS_Store
+results.transfer/

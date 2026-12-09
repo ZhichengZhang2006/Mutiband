@@ -1,0 +1,42 @@
+{
+  "package": "Multiband-A0_seed42_2026-12-09",
+  "variant": "A0",
+  "seed": 42,
+  "parameters": 115230,
+  "training_source_commit": "8326df2768f1976edc564af0d7ed58dd6adff038",
+  "result_commit": "5ea16e6ff97fa08fd0272f7c97210ce354ec7fa8",
+  "package_commit": "990ab5b7cfa94b2f980b280e03182c045f945d9a",
+  "local_branch": "experiment/a0-school-gpu-20261207",
+  "selected_checkpoints": {
+    "UIEB": {
+      "file": "checkpoints/UIEB_A0_s42.pt",
+      "sha256": "9b77df73fb1fbc193af0b9e67ecfd63193b980ed0e9f802b11c2f6fe154eb1ff",
+      "best_epoch": 54,
+      "epochs": 96
+    },
+    "LSUI": {
+      "file": "checkpoints/LSUI_A0_s42.pt",
+      "sha256": "a9a147740c362e84275f4d1f293d9abf0948e4ce4d354bfbfd4c3dec169916cc",
+      "best_epoch": 89,
+      "epochs": 96
+    },
+    "UFO": {
+      "file": "checkpoints/UFO_A0_s42.pt",
+      "sha256": "1b82a4c1b8e7dbf7c81e2bb0d085836adc9105a6479b2d6b86f4a0d46924c0a8",
+      "best_epoch": 54,
+      "epochs": 64
+    },
+    "EUVP-s": {
+      "file": "checkpoints/EUVP-s_A0_s42.pt",
+      "sha256": "b2ff2d41a1f29c3a50f8f57164a7d72bd640f0ed847f9c872f8b3bc6c723edd4",
+      "best_epoch": 64,
+      "epochs": 64
+    },
+    "EUVP-d": {
+      "file": "checkpoints/EUVP-d_A0_s42.pt",
+      "sha256": "7867bbebf1db7aaf6d4c66fa5212ab7fab839955074881820ee116c3c09ebcd5",
+      "best_epoch": 33,
+      "epochs": 64
+    }
+  }
+}
