@@ -14,7 +14,7 @@ import torch
 
 from src.data_cache import CachedPairs, verify_manifests
 from src.eval_model import evaluate_checkpoint
-from src.losses import PhaseOperatorLoss
+from src.losses import PhaseOperatorLoss, local_ssim_5
 from src.metrics import profile_model
 from src.models import DMOBNet
 
@@ -27,19 +27,25 @@ def seed_all(seed: int):
 
 
 @torch.no_grad()
-def eval_val_psnr(model: torch.nn.Module, val_data: CachedPairs, device: torch.device, batch_size: int = 16) -> float:
+def eval_val_metrics(model: torch.nn.Module, val_data: CachedPairs, device: torch.device, batch_size: int = 16):
     model.eval()
     total_psnr = 0.0
+    total_ssim5 = 0.0
+    total_mse = 0.0
     total_n = 0
     n = len(val_data)
     for start in range(0, n, batch_size):
         idx = np.arange(start, min(start + batch_size, n))
         raw, tgt = val_data.batch(idx, device)
         pred = model(raw).float().clamp(0.0, 1.0)
-        mse = (pred - tgt.float()).square().mean(dim=(1, 2, 3)).clamp_min(1e-12)
-        total_psnr += float((-10.0 * mse.log10()).sum().item())
+        tgt_f = tgt.float()
+        mse_vec = (pred - tgt_f).square().mean(dim=(1, 2, 3)).clamp_min(1e-12)
+        total_psnr += float((-10.0 * mse_vec.log10()).sum().item())
+        total_mse += float((mse_vec * (255.0 ** 2)).sum().item())
+        total_ssim5 += float(local_ssim_5(pred, tgt_f).item()) * len(idx)
         total_n += len(idx)
-    return total_psnr / max(total_n, 1)
+    denom = max(total_n, 1)
+    return total_psnr / denom, total_ssim5 / denom, total_mse / denom
 
 
 @torch.no_grad()
@@ -107,6 +113,8 @@ def train(args):
         "use_micro_res": not args.no_micro_res,
         "use_parallel_refiner": args.use_parallel_refiner,
         "refiner_width": args.refiner_width,
+        "fft_bottleneck": args.fft_bottleneck,
+        "refiner_guided": args.refiner_guided,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -146,9 +154,9 @@ def train(args):
         encoding="utf-8",
     )
 
-    best_raw_psnr = -1.0
-    best_ema_psnr = -1.0
-    best_overall_psnr = -1.0
+    best_raw_score = -1e9
+    best_ema_score = -1e9
+    best_overall_score = -1e9
     history = []
 
     n_train = len(train_data)
@@ -191,24 +199,26 @@ def train(args):
         scheduler.step()
         train_sec = time.perf_counter() - t0
 
-        raw_psnr = eval_val_psnr(model, val_data, device)
-        ema_psnr = eval_val_psnr(ema_model, val_data, device)
+        raw_psnr, raw_ssim5, _ = eval_val_metrics(model, val_data, device)
+        ema_psnr, ema_ssim5, ema_mse = eval_val_metrics(ema_model, val_data, device)
         avg_loss = loss_sum / max(steps_done, 1)
+        raw_score = raw_psnr + args.val_ssim_weight * raw_ssim5
+        ema_score = ema_psnr + args.val_ssim_weight * ema_ssim5
 
-        if raw_psnr > best_raw_psnr:
-            best_raw_psnr = raw_psnr
-            torch.save({"epoch": epoch, "val_psnr": raw_psnr, "source": "raw", "model_kwargs": model_kwargs, "model": model.state_dict()}, run_dir / "best_raw.pt")
-        if ema_psnr > best_ema_psnr:
-            best_ema_psnr = ema_psnr
-            torch.save({"epoch": epoch, "val_psnr": ema_psnr, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}, run_dir / "best_ema.pt")
+        if raw_score > best_raw_score:
+            best_raw_score = raw_score
+            torch.save({"epoch": epoch, "val_psnr": raw_psnr, "val_ssim5": raw_ssim5, "val_score": raw_score, "source": "raw", "model_kwargs": model_kwargs, "model": model.state_dict()}, run_dir / "best_raw.pt")
+        if ema_score > best_ema_score:
+            best_ema_score = ema_score
+            torch.save({"epoch": epoch, "val_psnr": ema_psnr, "val_ssim5": ema_ssim5, "val_score": ema_score, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}, run_dir / "best_ema.pt")
 
-        if max(raw_psnr, ema_psnr) > best_overall_psnr:
-            if ema_psnr >= raw_psnr:
-                best_overall_psnr = ema_psnr
-                best_state = {"epoch": epoch, "val_psnr": ema_psnr, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}
+        if max(raw_score, ema_score) > best_overall_score:
+            if ema_score >= raw_score:
+                best_overall_score = ema_score
+                best_state = {"epoch": epoch, "val_psnr": ema_psnr, "val_ssim5": ema_ssim5, "val_score": ema_score, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}
             else:
-                best_overall_psnr = raw_psnr
-                best_state = {"epoch": epoch, "val_psnr": raw_psnr, "source": "raw", "model_kwargs": model_kwargs, "model": model.state_dict()}
+                best_overall_score = raw_score
+                best_state = {"epoch": epoch, "val_psnr": raw_psnr, "val_ssim5": raw_ssim5, "val_score": raw_score, "source": "raw", "model_kwargs": model_kwargs, "model": model.state_dict()}
             torch.save(best_state, run_dir / "best.pt")
 
         history.append({
@@ -216,13 +226,16 @@ def train(args):
             "train_loss": round(avg_loss, 6),
             "val_psnr_raw": round(raw_psnr, 5),
             "val_psnr_ema": round(ema_psnr, 5),
-            "best_val_psnr": round(best_overall_psnr, 5),
+            "val_ssim_raw": round(raw_ssim5, 5),
+            "val_ssim_ema": round(ema_ssim5, 5),
+            "val_mse_ema": round(ema_mse, 3),
+            "best_val_score": round(best_overall_score, 5),
             "lr": cur_lr,
             "seconds": round(train_sec, 2),
         })
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
             print(
-                f"[{args.dataset} ep {epoch:03d}/{args.epochs:03d}] loss={avg_loss:.4f} | val_raw={raw_psnr:.4f} | val_ema={ema_psnr:.4f} | best={best_overall_psnr:.4f} | lr={cur_lr:.2e} | {train_sec:.1f}s",
+                f"[{args.dataset} ep {epoch:03d}/{args.epochs:03d}] loss={avg_loss:.4f} | val_raw={raw_psnr:.4f} ({raw_ssim5:.4f}) | val_ema={ema_psnr:.4f} ({ema_ssim5:.4f}) | best={best_overall_score:.4f} | lr={cur_lr:.2e} | {train_sec:.1f}s",
                 flush=True,
             )
 
@@ -281,6 +294,9 @@ def parse_args():
     p.add_argument("--no-micro-res", action="store_true")
     p.add_argument("--use-parallel-refiner", action="store_true")
     p.add_argument("--refiner-width", type=int, default=32)
+    p.add_argument("--fft-bottleneck", action="store_true")
+    p.add_argument("--refiner-guided", action="store_true")
+    p.add_argument("--val-ssim-weight", type=float, default=0.0)
 
     # Loss options
     p.add_argument("--w-log-mse", type=float, default=0.5)

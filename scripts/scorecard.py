@@ -141,6 +141,32 @@ EFFICIENCY_COMPETITORS = {
     "MambaCue": {"params_M": 1.8662, "gmacs": 18.3348, "runtime_s": 0.05886},
 }
 
+KEYPOINT_COMPETITORS = {
+    "WWE-UIE": 380.80,
+    "Phaseformer": 362.58,
+    "CDF-UIE": 358.12,
+    "SS-UIE": 372.30,
+    "AquaClarity": 371.58,
+    "CCL-Net": 367.98,
+    "FDCE-Net": 328.60,
+    "WaterNet": 341.18,
+    "SFG-Net": 343.18,
+    "MambaCue": 350.67,
+}
+
+DETECTION_COMPETITORS = {
+    "WWE-UIE": {"precision": 0.8689, "recall": 0.4825, "map50": 0.5548, "map50_95": 0.3842},
+    "Phaseformer": {"precision": 0.8993, "recall": 0.5484, "map50": 0.6322, "map50_95": 0.4418},
+    "CDF-UIE": {"precision": 0.9096, "recall": 0.4465, "map50": 0.5294, "map50_95": 0.3672},
+    "SS-UIE": {"precision": 0.8762, "recall": 0.5051, "map50": 0.5638, "map50_95": 0.3865},
+    "AquaClarity": {"precision": 0.8922, "recall": 0.5041, "map50": 0.5672, "map50_95": 0.3913},
+    "CCL-Net": {"precision": 0.6345, "recall": 0.4530, "map50": 0.5201, "map50_95": 0.3558},
+    "FDCE-Net": {"precision": 0.8916, "recall": 0.4860, "map50": 0.5561, "map50_95": 0.3874},
+    "WaterNet": {"precision": 0.6446, "recall": 0.4514, "map50": 0.5239, "map50_95": 0.3654},
+    "SFG-Net": {"precision": 0.9141, "recall": 0.4738, "map50": 0.5543, "map50_95": 0.3875},
+    "MambaCue": {"precision": 0.8774, "recall": 0.5349, "map50": 0.6205, "map50_95": 0.4196},
+}
+
 LOWER_IS_BETTER = {"mse", "niqe", "params_M", "gmacs", "runtime_s"}
 
 
@@ -163,10 +189,14 @@ def main():
     p.add_argument("--exp-dir", type=Path, required=True, help="e.g. results/dm_obnet_v3")
     p.add_argument("--seed", default="s42")
     p.add_argument("--nr-json", type=Path, default=None, help="Path to nr_summary.json")
+    p.add_argument("--kp-json", type=Path, default=None, help="Path to keypoints_ch60.json")
+    p.add_argument("--duo-json", type=Path, default=None, help="Path to DUO detection summary json")
+    p.add_argument("--protocol", default="baseline", choices=("baseline", "mambacue"))
     args = p.parse_args()
 
     rows = []
     eff_loaded = None
+    proto_map = {"ssim": "ssim5", "uiqm": "uiqm_m", "uciqe": "uciqe_m"} if args.protocol == "mambacue" else {}
 
     paired_spec = {
         "UIEB": ["ssim", "psnr", "mse"],
@@ -189,10 +219,13 @@ def main():
                 "runtime_s": eff["runtime_s_per_img"],
             }
         for m in metrics:
-            val = data["mean"][m]
+            key = proto_map.get(m, m)
+            if key not in data["mean"]:
+                key = m
+            val = data["mean"][key]
             comp = [PAIRED_COMPETITORS[c][ds][m] for c in PAIRED_COMPETITORS]
             rk, tot, best, top3 = rank_value(val, comp, m in LOWER_IS_BETTER)
-            rows.append((f"{ds}/{m}", val, rk, tot, best, top3))
+            rows.append(("Paired", f"{ds}/{m}", val, rk, tot, best, top3))
 
     if args.nr_json and args.nr_json.exists():
         nr_data = json.loads(args.nr_json.read_text(encoding="utf-8"))
@@ -206,26 +239,49 @@ def main():
                 val = mean[m]
                 comp = [NR_COMPETITORS[c][ds][m] for c in NR_COMPETITORS]
                 rk, tot, best, top3 = rank_value(val, comp, m in LOWER_IS_BETTER)
-                rows.append((f"{ds}/{m}", val, rk, tot, best, top3))
+                rows.append(("NR", f"{ds}/{m}", val, rk, tot, best, top3))
+
+    if args.kp_json and args.kp_json.exists():
+        kp_data = json.loads(args.kp_json.read_text(encoding="utf-8"))
+        val = kp_data["mean_256"]["enhanced"]
+        comp = list(KEYPOINT_COMPETITORS.values())
+        rk, tot, best, top3 = rank_value(val, comp, False)
+        rows.append(("Downstream", "CH60/keypoints", val, rk, tot, best, top3))
+
+    if args.duo_json and args.duo_json.exists():
+        duo_data = json.loads(args.duo_json.read_text(encoding="utf-8"))
+        dm = duo_data.get("enhanced", duo_data.get("mean", {}))
+        for m in ["precision", "recall", "map50", "map50_95"]:
+            if m in dm:
+                val = dm[m]
+                comp = [DETECTION_COMPETITORS[c][m] for c in DETECTION_COMPETITORS]
+                rk, tot, best, top3 = rank_value(val, comp, False)
+                rows.append(("Downstream", f"DUO/{m}", val, rk, tot, best, top3))
 
     if eff_loaded is not None:
         for m in ["params_M", "gmacs", "runtime_s"]:
             val = eff_loaded[m]
             comp = [EFFICIENCY_COMPETITORS[c][m] for c in EFFICIENCY_COMPETITORS]
             rk, tot, best, top3 = rank_value(val, comp, True)
-            rows.append((f"Eff/{m}", val, rk, tot, best, top3))
+            rows.append(("Efficiency", f"Eff/{m}", val, rk, tot, best, top3))
 
-    print(f"{'Metric':<18} {'Ours':>10} {'Rank':>7} {'BestComp':>10} {'Top3Cut':>10} {'Tag':>6}")
-    print("-" * 66)
-    n1 = sum(1 for r in rows if r[2] == 1)
-    n3 = sum(1 for r in rows if r[2] <= 3)
-    for name, val, rk, tot, best, top3 in rows:
+    print(f"Protocol={args.protocol} | {'Metric':<18} {'Ours':>10} {'Rank':>7} {'BestComp':>10} {'Top3Cut':>10} {'Tag':>6}")
+    print("-" * 74)
+    for _, name, val, rk, tot, best, top3 in rows:
         tag = "#1" if rk == 1 else ("Top3" if rk <= 3 else f"#{rk}")
         print(f"{name:<18} {val:>10.4f} {f'{rk}/{tot}':>7} {best:>10.4f} {top3:>10.4f} {tag:>6}")
-    print("-" * 66)
+    print("-" * 74)
+    for cat in ("Paired", "NR", "Efficiency", "Downstream"):
+        sub = [r for r in rows if r[0] == cat]
+        if sub:
+            c1 = sum(1 for r in sub if r[3] == 1)
+            c3 = sum(1 for r in sub if r[3] <= 3)
+            print(f"{cat:<12}: #1 = {c1}/{len(sub)} ({100.0*c1/len(sub):.1f}%), Top-3 = {c3}/{len(sub)} ({100.0*c3/len(sub):.1f}%)")
     total = len(rows)
     if total:
-        print(f"Summary ({total} evaluated metrics): #1 = {n1}/{total} ({100.0*n1/total:.1f}%), Top-3 = {n3}/{total} ({100.0*n3/total:.1f}%)")
+        n1 = sum(1 for r in rows if r[3] == 1)
+        n3 = sum(1 for r in rows if r[3] <= 3)
+        print(f"OVERALL ({total} metrics): #1 = {n1}/{total} ({100.0*n1/total:.1f}%), Top-3 = {n3}/{total} ({100.0*n3/total:.1f}%)")
 
 
 if __name__ == "__main__":

@@ -9,10 +9,10 @@ import numpy as np
 import torch
 
 from src.data_cache import CachedPairs, sha256_file, verify_manifests
-from src.metrics import load_lpips, nr_metrics, paired_metrics, profile_model
+from src.metrics import load_lpips, mambacue_metrics, nr_metrics, paired_metrics, profile_model
 from src.models import DMOBNet
 
-METRICS = ("psnr", "ssim", "mse", "uciqe", "uiqm", "lpips_vgg", "deltae00", "entropy")
+METRICS = ("psnr", "ssim", "mse", "uciqe", "uiqm", "lpips_vgg", "deltae00", "entropy", "ssim5", "uciqe_m", "uiqm_m")
 
 
 def write_csv_atomic(path: Path, records: list):
@@ -67,6 +67,7 @@ def evaluate_checkpoint(
         ref_np = target[0].permute(1, 2, 0).cpu().numpy()
         pm = paired_metrics(img_np, ref_np)
         nm = nr_metrics(img_np)
+        mm = mambacue_metrics(img_np, ref_np)
         lp = float(lpips_fn(pred, target).item())
         row = {
             "id": img_id,
@@ -78,6 +79,9 @@ def evaluate_checkpoint(
             "lpips_vgg": lp,
             "deltae00": pm["deltae00"],
             "entropy": nm["entropy"],
+            "ssim5": mm["ssim5"],
+            "uciqe_m": mm["uciqe_m"],
+            "uiqm_m": mm["uiqm_m"],
         }
         records.append(row)
 

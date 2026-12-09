@@ -76,6 +76,77 @@ def nr_metrics(pred: np.ndarray) -> dict:
     }
 
 
+def mambacue_metrics(pred: np.ndarray, target: np.ndarray = None) -> dict:
+    """Exact MambaCue/utils/metrics.py protocol (SSIM win_size=5, /100 CIELab UCIQE, 8x8 UIQM)."""
+    import cv2
+
+    p01 = np.nan_to_num(np.clip(pred.astype(np.float64), 0.0, 1.0))
+    lab = rgb2lab(p01)
+    lum = lab[..., 0] / 100.0
+    chroma = np.hypot(lab[..., 1], lab[..., 2]) / 100.0
+    sorted_lum = np.sort(lum.reshape(-1))
+    tail = max(1, sorted_lum.size // 100)
+    contrast_lum = float(np.mean(sorted_lum[-tail:]) - np.mean(sorted_lum[:tail]))
+    sat = chroma / np.sqrt(chroma ** 2 + lum ** 2 + 1e-12)
+    uciqe_m = 0.4680 * float(np.std(chroma)) + 0.2745 * contrast_lum + 0.2576 * float(np.mean(sat))
+
+    img255 = p01 * 255.0
+    r, g, b = img255[..., 0], img255[..., 1], img255[..., 2]
+    diff_rg = r - g
+    diff_yb = 0.5 * (r + g) - b
+    means, vars_ = [], []
+    for v in (diff_rg, diff_yb):
+        sv = np.sort(v.reshape(-1))
+        tr = int(sv.size * 0.1)
+        trimmed = sv[tr:-tr] if tr > 0 and 2 * tr < sv.size else sv
+        m = float(np.mean(trimmed))
+        means.append(m)
+        vars_.append(float(np.mean((v - m) ** 2)))
+    uicm = -0.0268 * float(np.hypot(means[0], means[1])) + 0.1586 * float(np.sqrt(vars_[0] + vars_[1]))
+
+    h, w = img255.shape[:2]
+    uism = 0.0
+    for ch_idx, wt in enumerate((0.299, 0.587, 0.114)):
+        ch = img255[..., ch_idx]
+        gx = cv2.Sobel(ch, cv2.CV_64F, 1, 0, ksize=3)
+        gy = cv2.Sobel(ch, cv2.CV_64F, 0, 1, ksize=3)
+        edge_img = np.hypot(gx, gy) * ch
+        eme_sum, blk_cnt = 0.0, 0
+        for row in range(0, h, 8):
+            for col in range(0, w, 8):
+                blk = edge_img[row : min(row + 8, h), col : min(col + 8, w)]
+                bmin, bmax = float(np.min(blk)), float(np.max(blk))
+                blk_cnt += 1
+                if bmax > bmin:
+                    eme_sum += float(np.log(max(bmax, 1.0) / max(bmin, 1.0)))
+        uism += wt * (2.0 * eme_sum / blk_cnt if blk_cnt else 0.0)
+
+    uiconm_terms, blk_cnt = 0.0, 0
+    for row in range(0, h, 8):
+        for col in range(0, w, 8):
+            blk = img255[row : min(row + 8, h), col : min(col + 8, w), :]
+            bmin, bmax = float(np.min(blk)), float(np.max(blk))
+            c = (bmax - bmin) / (bmax + bmin + 1e-12)
+            blk_cnt += 1
+            if c > 0.0:
+                uiconm_terms += float(c * np.log(c + 1e-12))
+    uiconm = -uiconm_terms / blk_cnt if blk_cnt else 0.0
+    uiqm_m = float(0.0282 * uicm + 0.2953 * uism + 3.5753 * uiconm)
+
+    out = {"uciqe_m": float(uciqe_m), "uiqm_m": uiqm_m}
+    if target is not None:
+        out["ssim5"] = float(
+            structural_similarity(
+                target,
+                pred,
+                data_range=1.0,
+                channel_axis=-1,
+                win_size=5,
+            )
+        )
+    return out
+
+
 def load_lpips(device: torch.device):
     import pyiqa
 

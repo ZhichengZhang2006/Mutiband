@@ -133,12 +133,13 @@ class WaterConvBlock(nn.Module):
 class CoarseFFTBlock(nn.Module):
     """Global spectral-domain 1x1 mixing in 2D RFFT space on coarse grids (FP32)."""
 
-    def __init__(self, width: int):
+    def __init__(self, width: int, bottleneck: bool = False):
         super().__init__()
+        mid = width if bottleneck else 2 * width
         self.spec_mlp = nn.Sequential(
-            nn.Conv2d(2 * width, 2 * width, 1),
+            nn.Conv2d(2 * width, mid, 1),
             nn.SiLU(),
-            nn.Conv2d(2 * width, 2 * width, 1),
+            nn.Conv2d(mid, 2 * width, 1),
         )
         self.gamma = nn.Parameter(torch.zeros(1))
 
@@ -238,6 +239,8 @@ class DMOBNet(nn.Module):
         use_micro_res: bool = False,
         use_parallel_refiner: bool = False,
         refiner_width: int = 32,
+        fft_bottleneck: bool = False,
+        refiner_guided: bool = False,
     ):
         super().__init__()
         if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0) or (use_parallel_refiner and refiner_width % 4 != 0):
@@ -265,6 +268,8 @@ class DMOBNet(nn.Module):
         self.use_micro_res = use_micro_res
         self.use_parallel_refiner = use_parallel_refiner
         self.refiner_width = refiner_width
+        self.fft_bottleneck = fft_bottleneck
+        self.refiner_guided = refiner_guided
 
         if use_dual_manifold:
             self.guidance = DualOpticalGuidance()
@@ -282,13 +287,13 @@ class DMOBNet(nn.Module):
             WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
             WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
         ])
-        self.s1_fft2 = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s1_fft2 = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
         self.s1_down2 = nn.Conv2d(width, width, 3, stride=2, padding=1)
         self.s1_e3 = nn.ModuleList([
             WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
             WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
         ])
-        self.s1_fft3 = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s1_fft3 = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
         self.s1_summary = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(width, width, 1), nn.SiLU())
         self.s1_fuse2 = nn.Conv2d(2 * width, width, 1)
         self.s1_d2 = WaterConvBlock(width, 1, use_water_film, bound_film=norm_film)
@@ -316,7 +321,7 @@ class DMOBNet(nn.Module):
         ])
         self.s2_down = nn.Conv2d(width, width, 3, stride=2, padding=1)
         self.s2_ctx = WaterConvBlock(width, 1, use_water_film, bound_film=norm_film)
-        self.s2_fft = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
+        self.s2_fft = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
         self.s2_fuse_out = nn.Conv2d(2 * width, width, 1)
 
         if use_half_res_bridge:
@@ -348,7 +353,8 @@ class DMOBNet(nn.Module):
             nn.init.zeros_(self.micro_head.bias)
 
         if use_parallel_refiner:
-            self.refiner_fuse = nn.Conv2d(12 + width, refiner_width, 1)
+            refiner_in_ch = (24 + (8 if use_dual_manifold else 0) + width) if refiner_guided else (12 + width)
+            self.refiner_fuse = nn.Conv2d(refiner_in_ch, refiner_width, 1)
             self.refiner_blocks = nn.ModuleList([
                 WaterConvBlock(refiner_width, 1, use_water_film, film_dim=width, bound_film=norm_film),
                 WaterConvBlock(refiner_width, 2, use_water_film, film_dim=width, bound_film=norm_film),
@@ -500,7 +506,14 @@ class DMOBNet(nn.Module):
 
         if self.use_parallel_refiner:
             packed_ref = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
-            ref_in = torch.cat((2.0 * packed_ref - 1.0, resize(feat_s2, packed_ref.shape[-2:])), dim=1)
+            parts = [2.0 * packed_ref - 1.0]
+            if self.refiner_guided:
+                parts.append(F.pixel_unshuffle((out - img_f).to(feat_s2.dtype), 2))
+                if self.use_dual_manifold:
+                    parts.append(F.pixel_unshuffle(g_lum.to(feat_s2.dtype), 2))
+                    parts.append(F.pixel_unshuffle(g_att.to(feat_s2.dtype), 2))
+            parts.append(resize(feat_s2, packed_ref.shape[-2:]))
+            ref_in = torch.cat(parts, dim=1)
             ref_feat = self._run_blocks(self.refiner_blocks, self.refiner_fuse(ref_in), w_emb)
             raw_ref = self.refiner_head(ref_feat)
             with torch.autocast(device_type=image.device.type, enabled=False):
