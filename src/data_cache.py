@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 
 def sha256_file(path: Path) -> str:
@@ -39,7 +40,7 @@ class CachedPairs:
     def __len__(self) -> int:
         return len(self.inputs)
 
-    def batch(self, indices, device: torch.device, rng: np.random.Generator = None, aug: bool = False):
+    def batch(self, indices, device: torch.device, rng: np.random.Generator = None, aug: bool = False, crop_prob: float = 0.0, crop_min_scale: float = 0.75):
         inp = np.array(self.inputs[indices], copy=True)
         tgt = np.array(self.targets[indices], copy=True)
 
@@ -63,4 +64,17 @@ class CachedPairs:
 
         inp_t = torch.from_numpy(np.ascontiguousarray(inp)).permute(0, 3, 1, 2).to(device).float().div_(255.0)
         tgt_t = torch.from_numpy(np.ascontiguousarray(tgt)).permute(0, 3, 1, 2).to(device).float().div_(255.0)
+
+        if aug and rng is not None and crop_prob > 0.0:
+            _, _, h, w = inp_t.shape
+            for i in range(len(indices)):
+                if rng.random() < crop_prob:
+                    scale = float(rng.uniform(crop_min_scale, 1.0))
+                    cs = max(64, int(round(min(h, w) * scale)))
+                    if cs < h and cs < w:
+                        y0 = int(rng.integers(0, h - cs + 1))
+                        x0 = int(rng.integers(0, w - cs + 1))
+                        inp_t[i : i + 1] = F.interpolate(inp_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs], size=(h, w), mode="bilinear", align_corners=False)
+                        tgt_t[i : i + 1] = F.interpolate(tgt_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs], size=(h, w), mode="bilinear", align_corners=False)
+
         return inp_t, tgt_t

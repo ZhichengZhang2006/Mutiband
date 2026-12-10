@@ -71,6 +71,24 @@ def fourier_amp_phase_loss(prediction: torch.Tensor, target: torch.Tensor):
     return l_amp, l_phase
 
 
+def rgb_to_lab_norm(x: torch.Tensor) -> torch.Tensor:
+    """Smooth differentiable sRGB [0,1] -> normalized CIELab (L/100, a/110, b/110)."""
+    xc = x.float().clamp(0.0, 1.0)
+    lin = torch.where(xc <= 0.04045, xc / 12.92, ((xc.clamp_min(0.04045) + 0.055) / 1.055) ** 2.4)
+    mat = xc.new_tensor([
+        [0.4124564 / 0.95047, 0.3575761 / 0.95047, 0.1804375 / 0.95047],
+        [0.2126729 / 1.00000, 0.7151522 / 1.00000, 0.0721750 / 1.00000],
+        [0.0193339 / 1.08883, 0.1191920 / 1.08883, 0.9503041 / 1.08883],
+    ])
+    xyz = torch.einsum("oc,bchw->bohw", mat, lin)
+    f_xyz = torch.where(xyz > 0.008856, xyz.clamp_min(0.008856) ** (1.0 / 3.0), 7.787 * xyz + 16.0 / 116.0)
+    fx, fy, fz = f_xyz[:, 0:1], f_xyz[:, 1:2], f_xyz[:, 2:3]
+    l_norm = (116.0 * fy - 16.0) / 100.0
+    a_norm = (500.0 * (fx - fy)) / 110.0
+    b_norm = (200.0 * (fy - fz)) / 110.0
+    return torch.cat((l_norm, a_norm, b_norm), dim=1)
+
+
 def operator_iso_depth_tv(aux: dict) -> torch.Tensor:
     """Spatial-only TV on 3D bilateral operator grids (smooth on iso-depth surfaces, sharp across bins)."""
     loss = 0.0
@@ -105,6 +123,7 @@ class PhaseOperatorLoss(nn.Module):
         w_dc: float = 0.0,
         w_lf: float = 0.0,
         w_j0: float = 0.0,
+        w_lab: float = 0.0,
     ):
         super().__init__()
         self.w_log_mse = w_log_mse
@@ -122,6 +141,7 @@ class PhaseOperatorLoss(nn.Module):
         self.w_dc = w_dc
         self.w_lf = w_lf
         self.w_j0 = w_j0
+        self.w_lab = w_lab
         self.ssim11 = GaussianSSIM11(channels=3)
         self.vgg_slices = None
         if w_perc > 0.0:
@@ -172,6 +192,8 @@ class PhaseOperatorLoss(nn.Module):
             total = total + self.w_ssim11 * (1.0 - self.ssim11(pred_c, tgt_f))
         if self.w_edge > 0.0:
             total = total + self.w_edge * trusted_edge_loss(pred_f, tgt_f, raw_f)
+        if self.w_lab > 0.0:
+            total = total + self.w_lab * F.l1_loss(rgb_to_lab_norm(pred_c), rgb_to_lab_norm(tgt_f))
 
         if self.w_amp > 0.0 or self.w_phase > 0.0:
             l_amp, l_phase = fourier_amp_phase_loss(pred_f, tgt_f)

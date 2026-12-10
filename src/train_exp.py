@@ -126,6 +126,8 @@ def train(args):
         "u_refiner_compact": args.u_refiner_compact,
         "full_res_head": args.full_res_head,
         "full_res_width": args.full_res_width,
+        "use_optical_anchors": args.use_optical_anchors,
+        "use_full_res_skip": args.use_full_res_skip,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -151,6 +153,7 @@ def train(args):
         w_dc=args.w_dc,
         w_lf=args.w_lf,
         w_j0=args.w_j0,
+        w_lab=args.w_lab,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -192,7 +195,8 @@ def train(args):
             batch_idx = perm[step_idx * args.batch_size : (step_idx + 1) * args.batch_size]
             if len(batch_idx) == 0:
                 continue
-            raw, tgt = train_data.batch(batch_idx, device, rng=rng, aug=args.aug)
+            cur_crop_prob = args.crop_prob if epoch <= cutmix_stop_epoch else 0.0
+            raw, tgt = train_data.batch(batch_idx, device, rng=rng, aug=args.aug, crop_prob=cur_crop_prob, crop_min_scale=args.crop_min_scale)
             if args.cutmix_prob > 0.0 and epoch <= cutmix_stop_epoch and rng.random() < args.cutmix_prob:
                 raw, tgt = apply_paired_cutmix(raw, tgt, rng)
 
@@ -287,6 +291,8 @@ def parse_args():
     p.add_argument("--aug", action="store_true", default=True)
     p.add_argument("--no-aug", dest="aug", action="store_false")
     p.add_argument("--cutmix-prob", type=float, default=0.30)
+    p.add_argument("--crop-prob", type=float, default=0.0)
+    p.add_argument("--crop-min-scale", type=float, default=0.75)
 
     # Model options
     p.add_argument("--width", type=int, default=60)
@@ -321,6 +327,8 @@ def parse_args():
     p.add_argument("--u-refiner-compact", action="store_true")
     p.add_argument("--full-res-head", action="store_true")
     p.add_argument("--full-res-width", type=int, default=16)
+    p.add_argument("--use-optical-anchors", action="store_true")
+    p.add_argument("--use-full-res-skip", action="store_true")
     p.add_argument("--val-ssim-weight", type=float, default=0.0)
 
     # Loss options
@@ -339,6 +347,7 @@ def parse_args():
     p.add_argument("--w-dc", type=float, default=0.0)
     p.add_argument("--w-lf", type=float, default=0.0)
     p.add_argument("--w-j0", type=float, default=0.0)
+    p.add_argument("--w-lab", type=float, default=0.0)
 
     # Paths & flags
     p.add_argument("--cache-root", type=Path, default=Path("cache"))
