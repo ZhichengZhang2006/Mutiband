@@ -1,0 +1,13 @@
+{
+  "dataset": "CH60",
+  "count": 60,
+  "checkpoint": "runs/dm_obnet_v5/UIEB/s42/best.pt",
+  "backend": "mambacue_exact",
+  "mean": {
+    "uciqe": 0.37221327258627845,
+    "niqe": 5.873127860304957,
+    "uranker": 1.5625956536115457,
+    "entropy": 7.318703283714472,
+    "uiqm": 3.5446450769438127
+  }
+}

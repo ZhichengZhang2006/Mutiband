@@ -1,0 +1,13 @@
+{
+  "dataset": "EUVP",
+  "count": 330,
+  "checkpoint": "runs/dm_obnet_v5/UIEB/s42/best.pt",
+  "backend": "mambacue_exact",
+  "mean": {
+    "uciqe": 0.372437572305628,
+    "niqe": 5.224211774086775,
+    "uranker": 1.8686107215302235,
+    "entropy": 7.316889343917402,
+    "uiqm": 3.3692081502528253
+  }
+}
