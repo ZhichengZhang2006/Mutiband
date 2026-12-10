@@ -102,6 +102,9 @@ class PhaseOperatorLoss(nn.Module):
         w_j1: float = 0.20,
         w_op_tv: float = 0.015,
         w_perc: float = 0.05,
+        w_dc: float = 0.0,
+        w_lf: float = 0.0,
+        w_j0: float = 0.0,
     ):
         super().__init__()
         self.w_log_mse = w_log_mse
@@ -116,6 +119,9 @@ class PhaseOperatorLoss(nn.Module):
         self.w_j1 = w_j1
         self.w_op_tv = w_op_tv
         self.w_perc = w_perc
+        self.w_dc = w_dc
+        self.w_lf = w_lf
+        self.w_j0 = w_j0
         self.ssim11 = GaussianSSIM11(channels=3)
         self.vgg_slices = None
         if w_perc > 0.0:
@@ -154,6 +160,11 @@ class PhaseOperatorLoss(nn.Module):
         l_charb = torch.sqrt(err.square() + 1e-6).mean()
         total = self.w_log_mse * l_log + self.w_mse * l_mse + self.w_charb * l_charb
 
+        if self.w_dc > 0.0:
+            total = total + self.w_dc * err.mean(dim=(-2, -1)).square().mean()
+        if self.w_lf > 0.0:
+            total = total + self.w_lf * F.avg_pool2d(err, 16).square().mean()
+
         pred_c = pred_f.clamp(0.0, 1.0)
         if self.w_ssim5 > 0.0:
             total = total + self.w_ssim5 * (1.0 - local_ssim_5(pred_c, tgt_f))
@@ -167,6 +178,12 @@ class PhaseOperatorLoss(nn.Module):
             total = total + self.w_amp * l_amp + self.w_phase * l_phase
 
         if aux is not None:
+            if aux.get("j0") is not None:
+                j0 = aux["j0"].float()
+                if self.w_j0 > 0.0:
+                    total = total + self.w_j0 * F.l1_loss(j0, tgt_f)
+                if self.w_dc > 0.0:
+                    total = total + 0.25 * self.w_dc * (j0 - tgt_f).mean(dim=(-2, -1)).square().mean()
             if self.w_j1 > 0.0 and aux.get("j1") is not None:
                 j1 = aux["j1"].float()
                 total = total + self.w_j1 * F.l1_loss(j1, tgt_f)

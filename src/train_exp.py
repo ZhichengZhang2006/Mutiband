@@ -119,6 +119,13 @@ def train(args):
         "sep_down": args.sep_down,
         "film_dim": args.film_dim,
         "u_refiner": args.u_refiner,
+        "use_global_prior": args.use_global_prior,
+        "use_coarse_nl": args.use_coarse_nl,
+        "use_s2_nl": args.use_s2_nl,
+        "hybrid_gated_refiner": args.hybrid_gated_refiner,
+        "u_refiner_compact": args.u_refiner_compact,
+        "full_res_head": args.full_res_head,
+        "full_res_width": args.full_res_width,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -141,6 +148,9 @@ def train(args):
         w_j1=args.w_j1,
         w_op_tv=args.w_op_tv,
         w_perc=args.w_perc,
+        w_dc=args.w_dc,
+        w_lf=args.w_lf,
+        w_j0=args.w_j0,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -304,6 +314,13 @@ def parse_args():
     p.add_argument("--sep-down", action="store_true")
     p.add_argument("--film-dim", type=int, default=None)
     p.add_argument("--u-refiner", action="store_true")
+    p.add_argument("--use-global-prior", action="store_true")
+    p.add_argument("--use-coarse-nl", action="store_true")
+    p.add_argument("--use-s2-nl", action="store_true")
+    p.add_argument("--hybrid-gated-refiner", action="store_true")
+    p.add_argument("--u-refiner-compact", action="store_true")
+    p.add_argument("--full-res-head", action="store_true")
+    p.add_argument("--full-res-width", type=int, default=16)
     p.add_argument("--val-ssim-weight", type=float, default=0.0)
 
     # Loss options
@@ -319,6 +336,9 @@ def parse_args():
     p.add_argument("--w-j1", type=float, default=0.20)
     p.add_argument("--w-op-tv", type=float, default=0.015)
     p.add_argument("--w-perc", type=float, default=0.05)
+    p.add_argument("--w-dc", type=float, default=0.0)
+    p.add_argument("--w-lf", type=float, default=0.0)
+    p.add_argument("--w-j0", type=float, default=0.0)
 
     # Paths & flags
     p.add_argument("--cache-root", type=Path, default=Path("cache"))

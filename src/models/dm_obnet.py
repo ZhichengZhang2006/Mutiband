@@ -205,6 +205,112 @@ class CoarseFFTBlock(nn.Module):
         return x + self.gamma.to(x.dtype) * out.to(x.dtype)
 
 
+class GlobalRadiometricPrior(nn.Module):
+    """Predicts image-wide affine + bias + quadratic tone prior from water stats & bottleneck features."""
+
+    def __init__(
+        self,
+        feat_dim: int,
+        film_dim: int = 0,
+        max_affine_delta: float = 2.0,
+        use_quad_tone: bool = True,
+        soft_bound_ops: bool = True,
+        bound_ops: bool = False,
+    ):
+        super().__init__()
+        self.max_affine_delta = max_affine_delta
+        self.use_quad_tone = use_quad_tone
+        self.soft_bound_ops = soft_bound_ops
+        self.bound_ops = bound_ops
+        in_dim = film_dim + 2 * feat_dim
+        out_dim = 15 if use_quad_tone else 12
+        self.fc = nn.Sequential(
+            nn.Linear(in_dim, feat_dim),
+            nn.SiLU(),
+            nn.Linear(feat_dim, out_dim),
+        )
+        nn.init.zeros_(self.fc[-1].weight)
+        nn.init.zeros_(self.fc[-1].bias)
+
+    def forward(self, img_f: torch.Tensor, e3: torch.Tensor, w_emb: torch.Tensor = None) -> torch.Tensor:
+        with torch.autocast(device_type=img_f.device.type, enabled=False):
+            e3f = e3.float()
+            gap = e3f.mean(dim=(-2, -1))
+            gmp = e3f.amax(dim=(-2, -1))
+            parts = [w_emb.float(), gap, gmp] if w_emb is not None else [gap, gmp]
+            p = self.fc(torch.cat(parts, dim=1))
+            b = img_f.shape[0]
+            delta_mat = self.max_affine_delta * p[:, :9].tanh().view(b, 3, 3, 1, 1)
+            eye3 = torch.eye(3, device=img_f.device, dtype=img_f.dtype).view(1, 3, 3, 1, 1)
+            mat_a = eye3 + delta_mat
+            if self.soft_bound_ops:
+                bias_b = 1.5 * p[:, 9:12].tanh().view(b, 3, 1, 1)
+            elif self.bound_ops:
+                bias_b = p[:, 9:12].tanh().view(b, 3, 1, 1)
+            else:
+                bias_b = p[:, 9:12].view(b, 3, 1, 1)
+            j0 = (mat_a * img_f[:, None]).sum(dim=2) + bias_b
+            if self.use_quad_tone:
+                quad_q = (1.5 * p[:, 12:15].tanh() if self.soft_bound_ops else p[:, 12:15].tanh()).view(b, 3, 1, 1)
+                j0 = j0 + quad_q * img_f * (1.0 - img_f)
+            return j0
+
+
+class CoarseNonLocalBlock(nn.Module):
+    """Resolution-safe 4-head non-local self-attention on coarse grids (<= max_grid)."""
+
+    def __init__(self, width: int, num_heads: int = 4, max_grid: int = 16):
+        super().__init__()
+        if width % num_heads != 0:
+            raise ValueError("width must be divisible by num_heads for CoarseNonLocalBlock")
+        self.num_heads = num_heads
+        self.head_dim = width // num_heads
+        self.max_grid = max_grid
+        self.pos_dw = nn.Conv2d(width, width, 3, padding=1, groups=width)
+        self.norm = nn.GroupNorm(4, width)
+        self.qkv = nn.Conv2d(width, 3 * width, 1)
+        self.proj = nn.Conv2d(width, width, 1)
+        self.gamma = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h, w = x.shape[-2:]
+        z = F.adaptive_avg_pool2d(x, (min(h, self.max_grid), min(w, self.max_grid))) if (h > self.max_grid or w > self.max_grid) else x
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            zf = z.float()
+            zf = zf + self.pos_dw(zf)
+            zn = self.norm(zf)
+            b, c, hz, wz = zn.shape
+            n_tok = hz * wz
+            q, k, v = self.qkv(zn).view(b, 3, self.num_heads, self.head_dim, n_tok).unbind(dim=1)
+            q_t = q.transpose(-2, -1)
+            attn = torch.matmul(q_t, k) * (self.head_dim ** -0.5)
+            attn = attn.softmax(dim=-1)
+            out = torch.matmul(v, attn.transpose(-2, -1)).reshape(b, c, hz, wz)
+            out = self.proj(out)
+            if (hz, wz) != (h, w):
+                out = resize(out, (h, w))
+        return x + self.gamma.to(x.dtype) * out.to(x.dtype)
+
+
+class FullResDetailHead(nn.Module):
+    """Fast 3-kernel norm-free full-resolution (HxW) residual detail refinement head."""
+
+    def __init__(self, in_ch: int, hidden_ch: int = 16):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, hidden_ch, 3, padding=1),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(hidden_ch, hidden_ch, 3, padding=1, groups=hidden_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(hidden_ch, 3, 1),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
 class ShiftInvariantDirectionalBands(nn.Module):
     """Undecimated a trous binomial pyramid + zero-phase 2nd-order anisotropic Hessian bands."""
 
@@ -295,10 +401,22 @@ class DMOBNet(nn.Module):
         sep_down: bool = False,
         film_dim: int = None,
         u_refiner: bool = False,
+        use_global_prior: bool = False,
+        use_coarse_nl: bool = False,
+        use_s2_nl: bool = False,
+        hybrid_gated_refiner: bool = False,
+        u_refiner_compact: bool = False,
+        full_res_head: bool = False,
+        full_res_width: int = 16,
     ):
         super().__init__()
-        if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0) or ((use_parallel_refiner or u_refiner) and refiner_width % 4 != 0):
-            raise ValueError("width, width_hi, and refiner_width must be divisible by 4 for GroupNorm(4, C)")
+        if (
+            width % 4 != 0
+            or (use_half_res_bridge and width_hi % 4 != 0)
+            or ((use_parallel_refiner or u_refiner) and refiner_width % 4 != 0)
+            or (full_res_head and full_res_width % 4 != 0)
+        ):
+            raise ValueError("width, width_hi, refiner_width, and full_res_width must be divisible by 4 for GroupNorm(4, C)")
         if num_bins < 2 or num_bins % 2 != 0:
             raise ValueError("num_bins must be an even integer >= 2")
 
@@ -328,9 +446,17 @@ class DMOBNet(nn.Module):
         self.sep_down = sep_down
         self.film_dim = film_dim
         self.u_refiner = u_refiner
+        self.use_global_prior = use_global_prior
+        self.use_coarse_nl = use_coarse_nl
+        self.use_s2_nl = use_s2_nl
+        self.hybrid_gated_refiner = hybrid_gated_refiner
+        self.u_refiner_compact = u_refiner_compact
+        self.full_res_head = full_res_head
+        self.full_res_width = full_res_width
 
         eff_film_dim = film_dim if film_dim is not None else width
         BlockCls = GatedWaterBlock if use_gated_blocks else WaterConvBlock
+        RefinerBlockCls = GatedWaterBlock if (use_gated_blocks or hybrid_gated_refiner) else WaterConvBlock
 
         if use_dual_manifold:
             self.guidance = DualOpticalGuidance()
@@ -355,7 +481,17 @@ class DMOBNet(nn.Module):
             BlockCls(width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
         ])
         self.s1_fft3 = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
+        self.s1_nl3 = CoarseNonLocalBlock(width) if use_coarse_nl else nn.Identity()
         self.s1_summary = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(width, width, 1), nn.SiLU())
+        if use_global_prior:
+            self.global_prior = GlobalRadiometricPrior(
+                feat_dim=width,
+                film_dim=eff_film_dim if use_water_film else 0,
+                max_affine_delta=max_affine_delta,
+                use_quad_tone=use_quad_tone,
+                soft_bound_ops=soft_bound_ops,
+                bound_ops=bound_ops,
+            )
         self.s1_fuse2 = nn.Conv2d(2 * width, width, 1)
         self.s1_d2 = BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film)
         self.s1_fuse1 = nn.Conv2d(2 * width, width, 1)
@@ -383,6 +519,7 @@ class DMOBNet(nn.Module):
         self.s2_down = make_downsampler(width, width, sep=sep_down)
         self.s2_ctx = BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film)
         self.s2_fft = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
+        self.s2_nl = CoarseNonLocalBlock(width) if use_s2_nl else nn.Identity()
         self.s2_fuse_out = nn.Conv2d(2 * width, width, 1)
 
         if use_half_res_bridge:
@@ -414,25 +551,45 @@ class DMOBNet(nn.Module):
             nn.init.zeros_(self.micro_head.bias)
 
         if u_refiner:
-            self.ur_stem = nn.Conv2d(24, refiner_width, 1)
-            self.ur_enc = nn.ModuleList([
-                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-            ])
-            self.ur_down = make_downsampler(refiner_width, refiner_width, sep=True)
-            self.ur_fuse_lo = nn.Conv2d(refiner_width + width, refiner_width, 1)
-            self.ur_mid = nn.ModuleList([
-                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-            ])
-            self.ur_fuse_hi = nn.Conv2d(2 * refiner_width, refiner_width, 1)
-            self.ur_dec = nn.ModuleList([
-                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
-            ])
+            ur_in_ch = (32 if use_dual_manifold else 24) if u_refiner_compact else 24
+            self.ur_stem = nn.Conv2d(ur_in_ch, refiner_width, 1)
+            if u_refiner_compact:
+                self.ur_enc = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
+                self.ur_down = make_downsampler(refiner_width, refiner_width, sep=True)
+                self.ur_fuse_lo = nn.Conv2d(refiner_width + width, refiner_width, 1)
+                self.ur_mid = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                    RefinerBlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
+                self.ur_fuse_hi = nn.Conv2d(2 * refiner_width, refiner_width, 1)
+                self.ur_dec = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
+            else:
+                self.ur_enc = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                    RefinerBlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
+                self.ur_down = make_downsampler(refiner_width, refiner_width, sep=True)
+                self.ur_fuse_lo = nn.Conv2d(refiner_width + width, refiner_width, 1)
+                self.ur_mid = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                    RefinerBlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
+                self.ur_fuse_hi = nn.Conv2d(2 * refiner_width, refiner_width, 1)
+                self.ur_dec = nn.ModuleList([
+                    RefinerBlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                    RefinerBlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                ])
             self.ur_head = nn.Conv2d(refiner_width, 24, 1)
             nn.init.zeros_(self.ur_head.weight)
             nn.init.zeros_(self.ur_head.bias)
+            if full_res_head:
+                self.ur_to_full = nn.Conv2d(refiner_width, 32, 1)
+                fr_in_ch = 16 if use_dual_manifold else 14
+                self.full_head = FullResDetailHead(fr_in_ch, hidden_ch=full_res_width)
         elif use_parallel_refiner:
             refiner_in_ch = (24 + (8 if use_dual_manifold else 0) + width) if refiner_guided else (12 + width)
             self.refiner_fuse = nn.Conv2d(refiner_in_ch, refiner_width, 1)
@@ -496,7 +653,7 @@ class DMOBNet(nn.Module):
         # Stage 1
         e1 = self._run_blocks(self.s1_e1, self.s1_stem(stem_in), w_emb)
         e2 = self.s1_fft2(self._run_blocks(self.s1_e2, self.s1_down1(e1), w_emb))
-        e3 = self.s1_fft3(self._run_blocks(self.s1_e3, self.s1_down2(e2), w_emb))
+        e3 = self.s1_nl3(self.s1_fft3(self._run_blocks(self.s1_e3, self.s1_down2(e2), w_emb)))
         e3 = e3 + self.s1_summary(e3)
 
         d2 = self.s1_d2(self.s1_fuse2(torch.cat((e2, resize(e3, e2.shape[-2:])), dim=1)), w_emb)
@@ -506,6 +663,8 @@ class DMOBNet(nn.Module):
         s1_ch_per_bin = 15 if self.use_quad_tone else 12
         with torch.autocast(device_type=image.device.type, enabled=False):
             img_f = image.float()
+            j0 = self.global_prior(img_f, e3, w_emb) if self.use_global_prior else None
+            base_s1 = j0 if self.use_global_prior else img_f
             s1_f = raw_s1.float()
             hg1, wg1 = s1_f.shape[-2:]
             if self.use_dual_manifold:
@@ -526,17 +685,17 @@ class DMOBNet(nn.Module):
                 bias_b = aff[:, 9:12].tanh()
             else:
                 bias_b = aff[:, 9:12]
-            j1_tilde = (mat_a * img_f[:, None]).sum(dim=2) + bias_b
+            j1_tilde = (mat_a * base_s1[:, None]).sum(dim=2) + bias_b
             if self.use_quad_tone:
                 quad_q = (1.5 * aff[:, 12:15].tanh()) if self.soft_bound_ops else aff[:, 12:15].tanh()
-                j1_tilde = j1_tilde + quad_q * img_f * (1.0 - img_f)
+                j1_tilde = j1_tilde + quad_q * base_s1 * (1.0 - base_s1)
 
         # Stage 2
         s2_img = j1_tilde if self.use_cascade else img_f
         packed_s2 = F.pixel_unshuffle(s2_img.to(feat_s1.dtype), 4)
         s2_in = self.s2_fuse_in(torch.cat((2.0 * packed_s2 - 1.0, feat_s1), dim=1))
         s2_loc = self._run_blocks(self.s2_local, s2_in, w_emb)
-        s2_ctx = self.s2_fft(self.s2_ctx(self.s2_down(s2_loc), w_emb))
+        s2_ctx = self.s2_nl(self.s2_fft(self.s2_ctx(self.s2_down(s2_loc), w_emb)))
         feat_s2 = self.s2_fuse_out(torch.cat((s2_loc, resize(s2_ctx, s2_loc.shape[-2:])), dim=1))
 
         if self.use_half_res_bridge:
@@ -588,7 +747,11 @@ class DMOBNet(nn.Module):
         if self.u_refiner:
             p_out = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
             p_raw = F.pixel_unshuffle(img_f.to(feat_s2.dtype), 2)
-            r_in = torch.cat((2.0 * p_out - 1.0, 2.0 * p_raw - 1.0), dim=1)
+            r_parts = [2.0 * p_out - 1.0, 2.0 * p_raw - 1.0]
+            if self.u_refiner_compact and self.use_dual_manifold:
+                r_parts.append(F.pixel_unshuffle(g_lum.to(feat_s2.dtype), 2))
+                r_parts.append(F.pixel_unshuffle(g_att.to(feat_s2.dtype), 2))
+            r_in = torch.cat(r_parts, dim=1)
             r_hi1 = self._run_blocks(self.ur_enc, self.ur_stem(r_in), w_emb)
             r_lo_in = torch.cat((self.ur_down(r_hi1), feat_s2), dim=1)
             r_lo = self._run_blocks(self.ur_mid, self.ur_fuse_lo(r_lo_in), w_emb)
@@ -603,6 +766,14 @@ class DMOBNet(nn.Module):
                 add_full = F.pixel_shuffle(ur_add, 2).tanh()
                 gain_full = F.pixel_shuffle(ur_gain, 2).tanh()
                 out = out * (1.0 + 0.25 * gain_full) + 0.5 * add_full
+            if self.full_res_head:
+                up_feat = F.pixel_shuffle(self.ur_to_full(r_hi2), 2)
+                fr_parts = [up_feat, 2.0 * out.to(up_feat.dtype) - 1.0, 2.0 * img_f.to(up_feat.dtype) - 1.0]
+                if self.use_dual_manifold:
+                    fr_parts.extend([g_lum.to(up_feat.dtype), g_att.to(up_feat.dtype)])
+                raw_full = self.full_head(torch.cat(fr_parts, dim=1))
+                with torch.autocast(device_type=image.device.type, enabled=False):
+                    out = out + 0.35 * raw_full.float().tanh()
         elif self.use_parallel_refiner:
             packed_ref = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
             parts = [2.0 * packed_ref - 1.0]
@@ -620,6 +791,7 @@ class DMOBNet(nn.Module):
 
         if return_aux:
             aux = {
+                "j0": j0,
                 "j1": j1_tilde,
                 "grid_lum": grid_lum,
                 "grid_att": grid_att,
