@@ -130,6 +130,56 @@ class WaterConvBlock(nn.Module):
         return x + self.mix(F.silu(h))
 
 
+class GatedWaterBlock(nn.Module):
+    """Water-conditioned SimpleGate + 1D-ECA block for sharper local contrast and structure."""
+
+    def __init__(
+        self,
+        width: int,
+        dilation: int = 1,
+        use_film: bool = True,
+        film_dim: int = None,
+        bound_film: bool = False,
+    ):
+        super().__init__()
+        self.norm = nn.GroupNorm(4, width)
+        self.depth = nn.Conv2d(width, width, 3, padding=dilation, dilation=dilation, groups=width)
+        self.pw1 = nn.Conv2d(width, 2 * width, 1)
+        self.eca = nn.Conv1d(1, 1, kernel_size=3, padding=1, bias=False)
+        self.pw2 = nn.Conv2d(width, width, 1)
+        self.beta = nn.Parameter(torch.full((1, width, 1, 1), 0.1))
+        self.use_film = use_film
+        self.bound_film = bound_film
+        if use_film:
+            in_dim = film_dim if film_dim is not None else width
+            self.film = nn.Linear(in_dim, 2 * width)
+            nn.init.zeros_(self.film.weight)
+            nn.init.zeros_(self.film.bias)
+
+    def forward(self, x: torch.Tensor, w_emb: torch.Tensor = None) -> torch.Tensor:
+        h = self.norm(self.depth(x))
+        if self.use_film and w_emb is not None:
+            scale, shift = self.film(w_emb).chunk(2, dim=1)
+            if self.bound_film:
+                scale = 0.5 * scale.tanh()
+                shift = 0.5 * shift.tanh()
+            h = h * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
+        h1, h2 = self.pw1(h).chunk(2, dim=1)
+        h = h1 * h2
+        attn = self.eca(h.mean(dim=(-2, -1)).unsqueeze(1)).sigmoid().squeeze(1)
+        h = h * attn[:, :, None, None]
+        return x + self.beta * self.pw2(h)
+
+
+def make_downsampler(in_ch: int, out_ch: int, sep: bool = False) -> nn.Module:
+    if sep:
+        return nn.Sequential(
+            nn.Conv2d(in_ch, in_ch, 3, stride=2, padding=1, groups=in_ch),
+            nn.Conv2d(in_ch, out_ch, 1),
+        )
+    return nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1)
+
+
 class CoarseFFTBlock(nn.Module):
     """Global spectral-domain 1x1 mixing in 2D RFFT space on coarse grids (FP32)."""
 
@@ -241,9 +291,13 @@ class DMOBNet(nn.Module):
         refiner_width: int = 32,
         fft_bottleneck: bool = False,
         refiner_guided: bool = False,
+        use_gated_blocks: bool = False,
+        sep_down: bool = False,
+        film_dim: int = None,
+        u_refiner: bool = False,
     ):
         super().__init__()
-        if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0) or (use_parallel_refiner and refiner_width % 4 != 0):
+        if width % 4 != 0 or (use_half_res_bridge and width_hi % 4 != 0) or ((use_parallel_refiner or u_refiner) and refiner_width % 4 != 0):
             raise ValueError("width, width_hi, and refiner_width must be divisible by 4 for GroupNorm(4, C)")
         if num_bins < 2 or num_bins % 2 != 0:
             raise ValueError("num_bins must be an even integer >= 2")
@@ -270,35 +324,42 @@ class DMOBNet(nn.Module):
         self.refiner_width = refiner_width
         self.fft_bottleneck = fft_bottleneck
         self.refiner_guided = refiner_guided
+        self.use_gated_blocks = use_gated_blocks
+        self.sep_down = sep_down
+        self.film_dim = film_dim
+        self.u_refiner = u_refiner
+
+        eff_film_dim = film_dim if film_dim is not None else width
+        BlockCls = GatedWaterBlock if use_gated_blocks else WaterConvBlock
 
         if use_dual_manifold:
             self.guidance = DualOpticalGuidance()
         if use_water_film:
-            self.water_encoder = WaterMomentEncoder(width, norm_input=norm_film)
+            self.water_encoder = WaterMomentEncoder(eff_film_dim, norm_input=norm_film)
 
         # Stage 1: Coarse 3-scale encoder-decoder
         self.s1_stem = nn.Conv2d(54, width, 3, padding=1)
         self.s1_e1 = nn.ModuleList([
-            WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
-            WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
+            BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            BlockCls(width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
         ])
-        self.s1_down1 = nn.Conv2d(width, width, 3, stride=2, padding=1)
+        self.s1_down1 = make_downsampler(width, width, sep=sep_down)
         self.s1_e2 = nn.ModuleList([
-            WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
-            WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
+            BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            BlockCls(width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
         ])
         self.s1_fft2 = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
-        self.s1_down2 = nn.Conv2d(width, width, 3, stride=2, padding=1)
+        self.s1_down2 = make_downsampler(width, width, sep=sep_down)
         self.s1_e3 = nn.ModuleList([
-            WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
-            WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
+            BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            BlockCls(width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
         ])
         self.s1_fft3 = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
         self.s1_summary = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(width, width, 1), nn.SiLU())
         self.s1_fuse2 = nn.Conv2d(2 * width, width, 1)
-        self.s1_d2 = WaterConvBlock(width, 1, use_water_film, bound_film=norm_film)
+        self.s1_d2 = BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film)
         self.s1_fuse1 = nn.Conv2d(2 * width, width, 1)
-        self.s1_d1 = WaterConvBlock(width, 1, use_water_film, bound_film=norm_film)
+        self.s1_d1 = BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film)
 
         s1_ch_per_bin = 15 if use_quad_tone else 12
         s1_out_ch = (2 * s1_ch_per_bin * num_bins) if use_dual_manifold else s1_ch_per_bin
@@ -316,19 +377,19 @@ class DMOBNet(nn.Module):
 
         self.s2_fuse_in = nn.Conv2d(48 + width, width, 1)
         self.s2_local = nn.ModuleList([
-            WaterConvBlock(width, 1, use_water_film, bound_film=norm_film),
-            WaterConvBlock(width, 2, use_water_film, bound_film=norm_film),
+            BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            BlockCls(width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
         ])
-        self.s2_down = nn.Conv2d(width, width, 3, stride=2, padding=1)
-        self.s2_ctx = WaterConvBlock(width, 1, use_water_film, bound_film=norm_film)
+        self.s2_down = make_downsampler(width, width, sep=sep_down)
+        self.s2_ctx = BlockCls(width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film)
         self.s2_fft = CoarseFFTBlock(width, bottleneck=fft_bottleneck) if use_coarse_fft else nn.Identity()
         self.s2_fuse_out = nn.Conv2d(2 * width, width, 1)
 
         if use_half_res_bridge:
             self.hi_fuse = nn.Conv2d(width + 12, width_hi, 1)
             self.hi_blocks = nn.ModuleList([
-                WaterConvBlock(width_hi, 1, use_water_film, film_dim=width, bound_film=norm_film),
-                WaterConvBlock(width_hi, 2, use_water_film, film_dim=width, bound_film=norm_film),
+                BlockCls(width_hi, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                BlockCls(width_hi, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
             ])
             s2_head_in = width_hi
         else:
@@ -352,12 +413,32 @@ class DMOBNet(nn.Module):
             nn.init.zeros_(self.micro_head.weight)
             nn.init.zeros_(self.micro_head.bias)
 
-        if use_parallel_refiner:
+        if u_refiner:
+            self.ur_stem = nn.Conv2d(24, refiner_width, 1)
+            self.ur_enc = nn.ModuleList([
+                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            ])
+            self.ur_down = make_downsampler(refiner_width, refiner_width, sep=True)
+            self.ur_fuse_lo = nn.Conv2d(refiner_width + width, refiner_width, 1)
+            self.ur_mid = nn.ModuleList([
+                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            ])
+            self.ur_fuse_hi = nn.Conv2d(2 * refiner_width, refiner_width, 1)
+            self.ur_dec = nn.ModuleList([
+                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+            ])
+            self.ur_head = nn.Conv2d(refiner_width, 24, 1)
+            nn.init.zeros_(self.ur_head.weight)
+            nn.init.zeros_(self.ur_head.bias)
+        elif use_parallel_refiner:
             refiner_in_ch = (24 + (8 if use_dual_manifold else 0) + width) if refiner_guided else (12 + width)
             self.refiner_fuse = nn.Conv2d(refiner_in_ch, refiner_width, 1)
             self.refiner_blocks = nn.ModuleList([
-                WaterConvBlock(refiner_width, 1, use_water_film, film_dim=width, bound_film=norm_film),
-                WaterConvBlock(refiner_width, 2, use_water_film, film_dim=width, bound_film=norm_film),
+                BlockCls(refiner_width, 1, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
+                BlockCls(refiner_width, 2, use_water_film, film_dim=eff_film_dim, bound_film=norm_film),
             ])
             self.refiner_head = nn.Conv2d(refiner_width, 12, 1)
             nn.init.zeros_(self.refiner_head.weight)
@@ -504,7 +585,25 @@ class DMOBNet(nn.Module):
                 micro = F.pixel_shuffle(raw_micro.float(), upscale)
                 out = out + 0.25 * micro.tanh()
 
-        if self.use_parallel_refiner:
+        if self.u_refiner:
+            p_out = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
+            p_raw = F.pixel_unshuffle(img_f.to(feat_s2.dtype), 2)
+            r_in = torch.cat((2.0 * p_out - 1.0, 2.0 * p_raw - 1.0), dim=1)
+            r_hi1 = self._run_blocks(self.ur_enc, self.ur_stem(r_in), w_emb)
+            r_lo_in = torch.cat((self.ur_down(r_hi1), feat_s2), dim=1)
+            r_lo = self._run_blocks(self.ur_mid, self.ur_fuse_lo(r_lo_in), w_emb)
+            r_hi2 = self._run_blocks(
+                self.ur_dec,
+                self.ur_fuse_hi(torch.cat((r_hi1, resize(r_lo, r_hi1.shape[-2:])), dim=1)),
+                w_emb,
+            )
+            raw_ur = self.ur_head(r_hi2)
+            with torch.autocast(device_type=image.device.type, enabled=False):
+                ur_add, ur_gain = raw_ur.float().chunk(2, dim=1)
+                add_full = F.pixel_shuffle(ur_add, 2).tanh()
+                gain_full = F.pixel_shuffle(ur_gain, 2).tanh()
+                out = out * (1.0 + 0.25 * gain_full) + 0.5 * add_full
+        elif self.use_parallel_refiner:
             packed_ref = F.pixel_unshuffle(out.to(feat_s2.dtype), 2)
             parts = [2.0 * packed_ref - 1.0]
             if self.refiner_guided:

@@ -77,6 +77,7 @@ def evaluate_nr(
     save_preds: bool = False,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
+    torch.set_num_threads(4)
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 

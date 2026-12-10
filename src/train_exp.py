@@ -115,6 +115,10 @@ def train(args):
         "refiner_width": args.refiner_width,
         "fft_bottleneck": args.fft_bottleneck,
         "refiner_guided": args.refiner_guided,
+        "use_gated_blocks": args.use_gated_blocks,
+        "sep_down": args.sep_down,
+        "film_dim": args.film_dim,
+        "u_refiner": args.u_refiner,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -296,6 +300,10 @@ def parse_args():
     p.add_argument("--refiner-width", type=int, default=32)
     p.add_argument("--fft-bottleneck", action="store_true")
     p.add_argument("--refiner-guided", action="store_true")
+    p.add_argument("--use-gated-blocks", action="store_true")
+    p.add_argument("--sep-down", action="store_true")
+    p.add_argument("--film-dim", type=int, default=None)
+    p.add_argument("--u-refiner", action="store_true")
     p.add_argument("--val-ssim-weight", type=float, default=0.0)
 
     # Loss options
