@@ -135,6 +135,7 @@ class PhaseOperatorLoss(nn.Module):
         w_grad: float = 0.0,
         w_iter: float = 0.0,
         w_j0_mse: float = 0.0,
+        perc_mode: str = "multi",
     ):
         super().__init__()
         self.w_log_mse = w_log_mse
@@ -156,6 +157,7 @@ class PhaseOperatorLoss(nn.Module):
         self.w_grad = w_grad
         self.w_iter = w_iter
         self.w_j0_mse = w_j0_mse
+        self.perc_mode = perc_mode
         self.ssim11 = GaussianSSIM11(channels=3)
         self.vgg_slices = None
         if w_perc > 0.0:
@@ -174,6 +176,11 @@ class PhaseOperatorLoss(nn.Module):
     def _perceptual(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         p = (pred.clamp(0.0, 1.0) - self.vgg_mean) / self.vgg_std
         t = (target - self.vgg_mean) / self.vgg_std
+        if self.perc_mode == "relu3_3":
+            p = self.vgg_slices(p)
+            with torch.no_grad():
+                t = self.vgg_slices(t)
+            return F.l1_loss(p, t)
         loss = 0.0
         for idx, layer in enumerate(self.vgg_slices):
             p = layer(p)
@@ -189,10 +196,12 @@ class PhaseOperatorLoss(nn.Module):
         raw_f = raw.float()
         err = pred_f - tgt_f
 
-        l_log = (err.square().mean((1, 2, 3)) + self.log_eps).log().mean()
         l_mse = err.square().mean()
         l_charb = torch.sqrt(err.square() + 1e-6).mean()
-        total = self.w_log_mse * l_log + self.w_mse * l_mse + self.w_charb * l_charb
+        total = self.w_mse * l_mse + self.w_charb * l_charb
+        if self.w_log_mse > 0.0:
+            l_log = (err.square().mean((1, 2, 3)) + self.log_eps).log().mean()
+            total = total + self.w_log_mse * l_log
 
         if self.w_dc > 0.0:
             total = total + self.w_dc * err.mean(dim=(-2, -1)).square().mean()

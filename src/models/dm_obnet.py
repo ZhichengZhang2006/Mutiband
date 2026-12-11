@@ -1247,6 +1247,7 @@ class UnifiedDMOBNet(nn.Module):
         use_dual_manifold: bool = True,
         use_coarse_fft: bool = True,
         use_directional: bool = True,
+        anchor_in_rad: bool = False,
     ):
         super().__init__()
         if any(c % 4 != 0 for c in (c0, c1, c2, c3)):
@@ -1267,6 +1268,8 @@ class UnifiedDMOBNet(nn.Module):
         self.use_dual_manifold = use_dual_manifold
         self.use_coarse_fft = use_coarse_fft
         self.use_directional = use_directional
+        self.anchor_in_rad = anchor_in_rad and use_optical_anchors
+        self.rad_ch_per_bin = 15 + (6 if self.anchor_in_rad else 0)
 
         if use_optical_anchors:
             self.optical_anchors = OpticalAnchorBasis()
@@ -1311,7 +1314,7 @@ class UnifiedDMOBNet(nn.Module):
             NAFWaterBlock(c2, 3, film_dim, ffn_expand=1),
             MDTABlock(c2, 4, film_dim),
         ])
-        rad_out = (2 * 15 * num_bins) if use_dual_manifold else 15
+        rad_out = (2 * self.rad_ch_per_bin * num_bins) if use_dual_manifold else self.rad_ch_per_bin
         self.rad_head = nn.Sequential(nn.Conv2d(c2, c2, 1), nn.SiLU(), nn.Conv2d(c2, rad_out, 1))
         nn.init.zeros_(self.rad_head[-1].weight)
         nn.init.zeros_(self.rad_head[-1].bias)
@@ -1414,8 +1417,8 @@ class UnifiedDMOBNet(nn.Module):
             hr, wr = rf.shape[-2:]
             if self.use_dual_manifold:
                 gl, ga = rf.chunk(2, dim=1)
-                grid_lum = gl.view(b, 15, self.num_bins, hr, wr)
-                grid_att = ga.view(b, 15, self.num_bins, hr, wr)
+                grid_lum = gl.view(b, self.rad_ch_per_bin, self.num_bins, hr, wr)
+                grid_att = ga.view(b, self.rad_ch_per_bin, self.num_bins, hr, wr)
                 sl = self._slice_bilateral(torch.cat((grid_lum, grid_att), dim=0), torch.cat((g_lum, g_att), dim=0))
                 aff = sl[:b] + sl[b:]
             else:
@@ -1426,6 +1429,10 @@ class UnifiedDMOBNet(nn.Module):
             j_rad = j_rad + 1.5 * aff[:, 9:12].tanh()
             bc = img_f.clamp(0.0, 1.0)
             j_rad = j_rad + 1.5 * aff[:, 12:15].tanh() * bc * (1.0 - bc)
+            if self.anchor_in_rad:
+                w_rc = 1.5 * aff[:, -6:-3].tanh()
+                w_st = 1.5 * aff[:, -3:].tanh()
+                j_rad = j_rad + w_rc * (i_rc - img_f) + w_st * (i_st - img_f)
 
         # H/2 Decoder + Multi-Band Anisotropic Spectral Coupling (MB-SD)
         p_rad = F.pixel_unshuffle(j_rad.clamp(0.0, 1.0).to(d2.dtype), 2)

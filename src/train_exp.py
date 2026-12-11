@@ -108,6 +108,7 @@ def train(args):
             "use_dual_manifold": not args.no_dual_manifold,
             "use_coarse_fft": not args.no_coarse_fft,
             "use_directional": not args.no_directional,
+            "anchor_in_rad": args.anchor_in_rad,
         }
     else:
         model_kwargs = {
@@ -180,6 +181,7 @@ def train(args):
         w_grad=args.w_grad,
         w_iter=args.w_iter,
         w_j0_mse=args.w_j0_mse,
+        perc_mode=args.perc_mode,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -368,6 +370,7 @@ def parse_args():
     p.add_argument("--full-res-head", action="store_true")
     p.add_argument("--full-res-width", type=int, default=16)
     p.add_argument("--use-optical-anchors", action="store_true")
+    p.add_argument("--anchor-in-rad", action="store_true")
     p.add_argument("--use-full-res-skip", action="store_true")
     p.add_argument("--num-iters", type=int, default=1)
     p.add_argument("--use-macro-unroll", action="store_true")
@@ -390,6 +393,7 @@ def parse_args():
     p.add_argument("--w-j1", type=float, default=0.20)
     p.add_argument("--w-op-tv", type=float, default=0.015)
     p.add_argument("--w-perc", type=float, default=0.05)
+    p.add_argument("--perc-mode", default="multi", choices=("multi", "relu3_3"))
     p.add_argument("--w-dc", type=float, default=0.0)
     p.add_argument("--w-lf", type=float, default=0.0)
     p.add_argument("--w-j0", type=float, default=0.0)
