@@ -93,7 +93,7 @@ def operator_iso_depth_tv(aux: dict) -> torch.Tensor:
     """Spatial-only TV on 3D bilateral operator grids (smooth on iso-depth surfaces, sharp across bins)."""
     loss = 0.0
     count = 0
-    for key in ("grid_lum", "grid_att"):
+    for key in ("grid_lum", "grid_att", "grid_lum_0", "grid_att_0"):
         g = aux.get(key)
         if g is not None:
             tv_w = g.diff(dim=-1).abs().mean()
@@ -103,6 +103,14 @@ def operator_iso_depth_tv(aux: dict) -> torch.Tensor:
     if count == 0:
         return torch.tensor(0.0)
     return loss / count
+
+
+def l1_grad_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    dx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+    dx_t = target[:, :, :, 1:] - target[:, :, :, :-1]
+    dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
+    dy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
+    return 0.5 * (F.l1_loss(dx_p, dx_t) + F.l1_loss(dy_p, dy_t))
 
 
 class PhaseOperatorLoss(nn.Module):
@@ -124,6 +132,9 @@ class PhaseOperatorLoss(nn.Module):
         w_lf: float = 0.0,
         w_j0: float = 0.0,
         w_lab: float = 0.0,
+        w_grad: float = 0.0,
+        w_iter: float = 0.0,
+        w_j0_mse: float = 0.0,
     ):
         super().__init__()
         self.w_log_mse = w_log_mse
@@ -142,6 +153,9 @@ class PhaseOperatorLoss(nn.Module):
         self.w_lf = w_lf
         self.w_j0 = w_j0
         self.w_lab = w_lab
+        self.w_grad = w_grad
+        self.w_iter = w_iter
+        self.w_j0_mse = w_j0_mse
         self.ssim11 = GaussianSSIM11(channels=3)
         self.vgg_slices = None
         if w_perc > 0.0:
@@ -192,6 +206,8 @@ class PhaseOperatorLoss(nn.Module):
             total = total + self.w_ssim11 * (1.0 - self.ssim11(pred_c, tgt_f))
         if self.w_edge > 0.0:
             total = total + self.w_edge * trusted_edge_loss(pred_f, tgt_f, raw_f)
+        if self.w_grad > 0.0:
+            total = total + self.w_grad * l1_grad_loss(pred_f, tgt_f)
         if self.w_lab > 0.0:
             total = total + self.w_lab * F.l1_loss(rgb_to_lab_norm(pred_c), rgb_to_lab_norm(tgt_f))
 
@@ -204,11 +220,30 @@ class PhaseOperatorLoss(nn.Module):
                 j0 = aux["j0"].float()
                 if self.w_j0 > 0.0:
                     total = total + self.w_j0 * F.l1_loss(j0, tgt_f)
+                if self.w_j0_mse > 0.0:
+                    total = total + self.w_j0_mse * F.mse_loss(j0, tgt_f)
                 if self.w_dc > 0.0:
                     total = total + 0.25 * self.w_dc * (j0 - tgt_f).mean(dim=(-2, -1)).square().mean()
-            if self.w_j1 > 0.0 and aux.get("j1") is not None:
-                j1 = aux["j1"].float()
-                total = total + self.w_j1 * F.l1_loss(j1, tgt_f)
+            if self.w_j1 > 0.0:
+                iter_j1s = aux.get("iter_j1s")
+                if iter_j1s:
+                    j1_loss = sum(F.l1_loss(j1_t.float(), tgt_f) for j1_t in iter_j1s) / len(iter_j1s)
+                    total = total + self.w_j1 * j1_loss
+                elif aux.get("j1") is not None:
+                    j1 = aux["j1"].float()
+                    total = total + self.w_j1 * F.l1_loss(j1, tgt_f)
+            if self.w_iter > 0.0 and aux.get("iter_preds"):
+                iter_preds = aux["iter_preds"]
+                iter_loss = 0.0
+                for p_mid in iter_preds:
+                    pm_f = p_mid.float()
+                    e_mid = pm_f - tgt_f
+                    iter_loss = iter_loss + (
+                        3.0 * torch.sqrt(e_mid.square() + 1e-6).mean()
+                        + 10.0 * e_mid.square().mean()
+                        + (1.0 - self.ssim11(pm_f.clamp(0.0, 1.0), tgt_f))
+                    )
+                total = total + self.w_iter * (iter_loss / len(iter_preds))
             if self.w_op_tv > 0.0:
                 op_tv = operator_iso_depth_tv(aux)
                 if torch.is_tensor(op_tv):

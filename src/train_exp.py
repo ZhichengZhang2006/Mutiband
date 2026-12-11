@@ -128,6 +128,12 @@ def train(args):
         "full_res_width": args.full_res_width,
         "use_optical_anchors": args.use_optical_anchors,
         "use_full_res_skip": args.use_full_res_skip,
+        "num_iters": args.num_iters,
+        "use_macro_unroll": args.use_macro_unroll,
+        "s1_d1_blocks": args.s1_d1_blocks,
+        "hi_skip_ch": args.hi_skip_ch,
+        "ur_dw_kernel": args.ur_dw_kernel,
+        "gated_full_head": args.gated_full_head,
     }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
@@ -154,6 +160,9 @@ def train(args):
         w_lf=args.w_lf,
         w_j0=args.w_j0,
         w_lab=args.w_lab,
+        w_grad=args.w_grad,
+        w_iter=args.w_iter,
+        w_j0_mse=args.w_j0_mse,
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -329,6 +338,12 @@ def parse_args():
     p.add_argument("--full-res-width", type=int, default=16)
     p.add_argument("--use-optical-anchors", action="store_true")
     p.add_argument("--use-full-res-skip", action="store_true")
+    p.add_argument("--num-iters", type=int, default=1)
+    p.add_argument("--use-macro-unroll", action="store_true")
+    p.add_argument("--s1-d1-blocks", type=int, default=1)
+    p.add_argument("--hi-skip-ch", type=int, default=8)
+    p.add_argument("--ur-dw-kernel", type=int, default=3)
+    p.add_argument("--gated-full-head", action="store_true")
     p.add_argument("--val-ssim-weight", type=float, default=0.0)
 
     # Loss options
@@ -348,6 +363,9 @@ def parse_args():
     p.add_argument("--w-lf", type=float, default=0.0)
     p.add_argument("--w-j0", type=float, default=0.0)
     p.add_argument("--w-lab", type=float, default=0.0)
+    p.add_argument("--w-grad", type=float, default=0.0)
+    p.add_argument("--w-iter", type=float, default=0.0)
+    p.add_argument("--w-j0-mse", type=float, default=0.0)
 
     # Paths & flags
     p.add_argument("--cache-root", type=Path, default=Path("cache"))
