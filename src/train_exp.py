@@ -93,48 +93,65 @@ def train(args):
     seed_all(args.seed)
     rng = np.random.default_rng(args.seed)
 
-    model_kwargs = {
-        "width": args.width,
-        "num_bins": args.num_bins,
-        "max_affine_delta": args.max_affine_delta,
-        "max_band_gain": args.max_band_gain,
-        "use_dual_manifold": not args.no_dual_manifold,
-        "use_water_film": not args.no_water_film,
-        "use_coarse_fft": not args.no_coarse_fft,
-        "use_cascade": not args.no_cascade,
-        "use_directional": not args.no_directional,
-        "band_type": args.band_type,
-        "norm_film": not args.no_norm_film,
-        "use_quad_tone": not args.no_quad_tone,
-        "bound_ops": not args.no_bound_ops,
-        "soft_bound_ops": args.soft_bound_ops,
-        "use_half_res_bridge": not args.no_half_res_bridge,
-        "width_hi": args.width_hi,
-        "use_micro_res": not args.no_micro_res,
-        "use_parallel_refiner": args.use_parallel_refiner,
-        "refiner_width": args.refiner_width,
-        "fft_bottleneck": args.fft_bottleneck,
-        "refiner_guided": args.refiner_guided,
-        "use_gated_blocks": args.use_gated_blocks,
-        "sep_down": args.sep_down,
-        "film_dim": args.film_dim,
-        "u_refiner": args.u_refiner,
-        "use_global_prior": args.use_global_prior,
-        "use_coarse_nl": args.use_coarse_nl,
-        "use_s2_nl": args.use_s2_nl,
-        "hybrid_gated_refiner": args.hybrid_gated_refiner,
-        "u_refiner_compact": args.u_refiner_compact,
-        "full_res_head": args.full_res_head,
-        "full_res_width": args.full_res_width,
-        "use_optical_anchors": args.use_optical_anchors,
-        "use_full_res_skip": args.use_full_res_skip,
-        "num_iters": args.num_iters,
-        "use_macro_unroll": args.use_macro_unroll,
-        "s1_d1_blocks": args.s1_d1_blocks,
-        "hi_skip_ch": args.hi_skip_ch,
-        "ur_dw_kernel": args.ur_dw_kernel,
-        "gated_full_head": args.gated_full_head,
-    }
+    if args.arch == "unified_v9":
+        model_kwargs = {
+            "arch": "unified_v9",
+            "c0": args.c0,
+            "c1": args.c1,
+            "c2": args.c2,
+            "c3": args.c3,
+            "num_bins": args.num_bins,
+            "film_dim": args.film_dim if args.film_dim is not None else 32,
+            "max_affine_delta": args.max_affine_delta,
+            "max_band_gain": args.max_band_gain,
+            "use_optical_anchors": args.use_optical_anchors,
+            "use_dual_manifold": not args.no_dual_manifold,
+            "use_coarse_fft": not args.no_coarse_fft,
+            "use_directional": not args.no_directional,
+        }
+    else:
+        model_kwargs = {
+            "width": args.width,
+            "num_bins": args.num_bins,
+            "max_affine_delta": args.max_affine_delta,
+            "max_band_gain": args.max_band_gain,
+            "use_dual_manifold": not args.no_dual_manifold,
+            "use_water_film": not args.no_water_film,
+            "use_coarse_fft": not args.no_coarse_fft,
+            "use_cascade": not args.no_cascade,
+            "use_directional": not args.no_directional,
+            "band_type": args.band_type,
+            "norm_film": not args.no_norm_film,
+            "use_quad_tone": not args.no_quad_tone,
+            "bound_ops": not args.no_bound_ops,
+            "soft_bound_ops": args.soft_bound_ops,
+            "use_half_res_bridge": not args.no_half_res_bridge,
+            "width_hi": args.width_hi,
+            "use_micro_res": not args.no_micro_res,
+            "use_parallel_refiner": args.use_parallel_refiner,
+            "refiner_width": args.refiner_width,
+            "fft_bottleneck": args.fft_bottleneck,
+            "refiner_guided": args.refiner_guided,
+            "use_gated_blocks": args.use_gated_blocks,
+            "sep_down": args.sep_down,
+            "film_dim": args.film_dim,
+            "u_refiner": args.u_refiner,
+            "use_global_prior": args.use_global_prior,
+            "use_coarse_nl": args.use_coarse_nl,
+            "use_s2_nl": args.use_s2_nl,
+            "hybrid_gated_refiner": args.hybrid_gated_refiner,
+            "u_refiner_compact": args.u_refiner_compact,
+            "full_res_head": args.full_res_head,
+            "full_res_width": args.full_res_width,
+            "use_optical_anchors": args.use_optical_anchors,
+            "use_full_res_skip": args.use_full_res_skip,
+            "num_iters": args.num_iters,
+            "use_macro_unroll": args.use_macro_unroll,
+            "s1_d1_blocks": args.s1_d1_blocks,
+            "hi_skip_ch": args.hi_skip_ch,
+            "ur_dw_kernel": args.ur_dw_kernel,
+            "gated_full_head": args.gated_full_head,
+        }
     model = DMOBNet(**model_kwargs).to(device)
     ema_model = copy.deepcopy(model).to(device).eval()
     for p in ema_model.parameters():
@@ -188,10 +205,12 @@ def train(args):
     n_train = len(train_data)
     steps_per_epoch = math.ceil(n_train / args.batch_size)
     cutmix_stop_epoch = int(0.8 * args.epochs)
+    crop_stop_epoch = int(args.crop_stop_frac * args.epochs)
     if args.smoke:
         args.epochs = 1
         steps_per_epoch = min(steps_per_epoch, 4)
         cutmix_stop_epoch = 1
+        crop_stop_epoch = 1
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -204,7 +223,7 @@ def train(args):
             batch_idx = perm[step_idx * args.batch_size : (step_idx + 1) * args.batch_size]
             if len(batch_idx) == 0:
                 continue
-            cur_crop_prob = args.crop_prob if epoch <= cutmix_stop_epoch else 0.0
+            cur_crop_prob = args.crop_prob if epoch <= crop_stop_epoch else 0.0
             raw, tgt = train_data.batch(batch_idx, device, rng=rng, aug=args.aug, crop_prob=cur_crop_prob, crop_min_scale=args.crop_min_scale)
             if args.cutmix_prob > 0.0 and epoch <= cutmix_stop_epoch and rng.random() < args.cutmix_prob:
                 raw, tgt = apply_paired_cutmix(raw, tgt, rng)
@@ -239,7 +258,12 @@ def train(args):
             best_ema_score = ema_score
             torch.save({"epoch": epoch, "val_psnr": ema_psnr, "val_ssim5": ema_ssim5, "val_score": ema_score, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}, run_dir / "best_ema.pt")
 
-        if max(raw_score, ema_score) > best_overall_score:
+        if args.prefer_ema and epoch >= max(15, 3 * args.warmup_epochs):
+            if ema_score > best_overall_score:
+                best_overall_score = ema_score
+                best_state = {"epoch": epoch, "val_psnr": ema_psnr, "val_ssim5": ema_ssim5, "val_score": ema_score, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}
+                torch.save(best_state, run_dir / "best.pt")
+        elif max(raw_score, ema_score) > best_overall_score:
             if ema_score >= raw_score:
                 best_overall_score = ema_score
                 best_state = {"epoch": epoch, "val_psnr": ema_psnr, "val_ssim5": ema_ssim5, "val_score": ema_score, "source": "ema", "model_kwargs": model_kwargs, "model": ema_model.state_dict()}
@@ -302,8 +326,15 @@ def parse_args():
     p.add_argument("--cutmix-prob", type=float, default=0.30)
     p.add_argument("--crop-prob", type=float, default=0.0)
     p.add_argument("--crop-min-scale", type=float, default=0.75)
+    p.add_argument("--crop-stop-frac", type=float, default=0.8)
+    p.add_argument("--prefer-ema", action="store_true")
 
     # Model options
+    p.add_argument("--arch", default="legacy", choices=("legacy", "unified_v9"))
+    p.add_argument("--c0", type=int, default=24)
+    p.add_argument("--c1", type=int, default=40)
+    p.add_argument("--c2", type=int, default=60)
+    p.add_argument("--c3", type=int, default=80)
     p.add_argument("--width", type=int, default=60)
     p.add_argument("--width-hi", type=int, default=32)
     p.add_argument("--num-bins", type=int, default=8)
