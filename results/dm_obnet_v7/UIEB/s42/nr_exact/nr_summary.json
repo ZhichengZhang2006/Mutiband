@@ -1,0 +1,28 @@
+{
+  "CH60": {
+    "dataset": "CH60",
+    "count": 60,
+    "checkpoint": "runs/dm_obnet_v7/UIEB/s42/best.pt",
+    "backend": "mambacue_exact",
+    "mean": {
+      "uciqe": 0.36420056907439524,
+      "niqe": 5.7010091997721615,
+      "uranker": 1.6050680125132204,
+      "entropy": 7.344661391225363,
+      "uiqm": 3.5823029981193923
+    }
+  },
+  "U45": {
+    "dataset": "U45",
+    "count": 45,
+    "checkpoint": "runs/dm_obnet_v7/UIEB/s42/best.pt",
+    "backend": "mambacue_exact",
+    "mean": {
+      "uciqe": 0.39079033566901084,
+      "niqe": 4.1104221867715465,
+      "uranker": 1.9310165281097094,
+      "entropy": 7.562720367059006,
+      "uiqm": 3.4373086675076814
+    }
+  }
+}

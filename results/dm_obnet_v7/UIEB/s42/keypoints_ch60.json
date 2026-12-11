@@ -1,0 +1,13 @@
+{
+  "dataset": "/home/user/UnderWaterDataset/CH60/test",
+  "count": 60,
+  "checkpoint": "runs/dm_obnet_v7/UIEB/s42/best.pt",
+  "mean_256": {
+    "original": 207.31666666666666,
+    "enhanced": 505.6
+  },
+  "mean_native": {
+    "original": 1813.35,
+    "enhanced": 3819.0333333333333
+  }
+}
