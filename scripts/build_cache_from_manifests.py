@@ -11,34 +11,52 @@ from PIL import Image, ImageOps
 from src.data_cache import verify_manifests
 
 
+def _try_with_ext_fallback(path: Path):
+    if path.is_file():
+        return path
+    parent = path.parent
+    if not parent.is_dir():
+        return None
+    stem = path.stem
+    for ext in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".JPG", ".JPEG", ".PNG"):
+        alt = parent / f"{stem}{ext}"
+        if alt.is_file():
+            return alt
+    return None
+
+
 def _resolve_media_path(raw_path: str, dataset_root: Path, dataset_name: str, split: str, kind: str) -> Path:
     norm = raw_path.replace("\\", "/")
     marker = "UnderWaterDataset/"
     rel = norm.split(marker, 1)[1] if marker in norm else norm
-    cand = dataset_root / rel
-    if cand.is_file():
-        return cand
+    found = _try_with_ext_fallback(dataset_root / rel)
+    if found is not None:
+        return found
 
     # Fallback if Drive extracted with an extra UnderWaterDataset nesting or split naming variation
-    alt_sub = dataset_root / "UnderWaterDataset" / rel
-    if alt_sub.is_file():
-        return alt_sub
+    found = _try_with_ext_fallback(dataset_root / "UnderWaterDataset" / rel)
+    if found is not None:
+        return found
 
     fname = Path(rel).name
     ds_dir = dataset_root / dataset_name
     if not ds_dir.is_dir() and (dataset_root / "UnderWaterDataset" / dataset_name).is_dir():
         ds_dir = dataset_root / "UnderWaterDataset" / dataset_name
 
-    # Common direct split layouts
+    # Common direct split and non-split layouts (with automatic extension fallback)
     split_candidates = [
         ds_dir / split / ("GT" if kind == "target" else "input") / fname,
         ds_dir / split / ("target" if kind == "target" else "input") / fname,
         ds_dir / ("test" if split == "test" else "train") / ("GT" if kind == "target" else "input") / fname,
         ds_dir / ("train" if split in ("train", "val") else "test") / ("GT" if kind == "target" else "input") / fname,
+        ds_dir / ("GT" if kind == "target" else "input") / fname,
+        ds_dir / ("target" if kind == "target" else "input") / fname,
+        ds_dir / ("reference-890" if kind == "target" else "raw-890") / fname,
     ]
     for p in split_candidates:
-        if p.is_file():
-            return p
+        found = _try_with_ext_fallback(p)
+        if found is not None:
+            return found
 
     raise FileNotFoundError(f"Could not locate {dataset_name}/{split} {kind} image for manifest entry: {raw_path} under {dataset_root}")
 
