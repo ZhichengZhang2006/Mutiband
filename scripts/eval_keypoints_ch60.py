@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from src.models import DMOBNet
+from src.models import build_model
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -26,7 +26,7 @@ def main():
     torch.set_num_threads(4)
     device = torch.device(args.device)
     ckpt = torch.load(args.checkpoint, map_location="cpu")
-    model = DMOBNet(**ckpt["model_kwargs"]).to(device).eval()
+    model = build_model(ckpt["model_kwargs"]).to(device).eval()
     model.load_state_dict(ckpt["model"], strict=True)
 
     sift = cv2.SIFT_create()

@@ -16,7 +16,7 @@ import torch
 from PIL import Image, ImageOps
 
 from src.metrics import nr_metrics
-from src.models import DMOBNet
+from src.models import build_model
 
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -82,7 +82,7 @@ def evaluate_nr(
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     ckpt = torch.load(checkpoint_path, map_location="cpu")
-    model = DMOBNet(**ckpt["model_kwargs"]).to(device).eval()
+    model = build_model(ckpt["model_kwargs"]).to(device).eval()
     model.load_state_dict(ckpt["model"], strict=True)
 
     bench_fn = load_benchmark_nr_backend(mambacue_dir)

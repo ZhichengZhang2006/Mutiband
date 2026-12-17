@@ -167,6 +167,8 @@ def profile_model(model: torch.nn.Module, device: torch.device, size: int = 256)
     except Exception:
         macs = None
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     for _ in range(30):
         _ = model(x)
     if device.type == "cuda":
@@ -178,10 +180,13 @@ def profile_model(model: torch.nn.Module, device: torch.device, size: int = 256)
     if device.type == "cuda":
         torch.cuda.synchronize()
     dt = (time.perf_counter() - t0) / n_runs
+    peak_vram_mb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 2) if device.type == "cuda" else None
     return {
         "params": int(params),
         "params_M": round(params / 1e6, 4),
         "macs": macs,
         "gmacs": round(macs / 1e9, 4) if macs is not None else None,
         "runtime_s_per_img": round(dt, 6),
+        "throughput_fps": round(1.0 / max(dt, 1e-9), 2),
+        "peak_vram_mb": peak_vram_mb,
     }

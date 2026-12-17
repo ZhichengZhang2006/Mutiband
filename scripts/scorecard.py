@@ -276,7 +276,21 @@ def main():
         if sub:
             c1 = sum(1 for r in sub if r[3] == 1)
             c3 = sum(1 for r in sub if r[3] <= 3)
-            print(f"{cat:<12}: #1 = {c1}/{len(sub)} ({100.0*c1/len(sub):.1f}%), Top-3 = {c3}/{len(sub)} ({100.0*c3/len(sub):.1f}%)")
+            worst = max(r[3] for r in sub)
+            print(f"{cat:<12}: #1 = {c1}/{len(sub)} ({100.0*c1/len(sub):.1f}%), Top-3 = {c3}/{len(sub)} ({100.0*c3/len(sub):.1f}%), Worst = #{worst}")
+    # Goal audit: 15 core FR metrics (SSIM, PSNR, MSE x 5)
+    core_fr = [r for r in rows if r[0] == "Paired" and r[1].split("/")[1] in ("ssim", "psnr", "mse")]
+    if core_fr:
+        c1 = sum(1 for r in core_fr if r[3] == 1)
+        c2 = sum(1 for r in core_fr if r[3] <= 2)
+        worst = max(r[3] for r in core_fr)
+        print(f"Core FR (15): #1 = {c1}/{len(core_fr)} (stage>=13, exp>=14, ideal=15), Top-2 = {c2}/{len(core_fr)}, Worst = #{worst} (target<=#2)")
+    nr_sub = [r for r in rows if r[0] == "NR"]
+    if nr_sub:
+        c1 = sum(1 for r in nr_sub if r[3] == 1)
+        c3 = sum(1 for r in nr_sub if r[3] <= 3)
+        worst = max(r[3] for r in nr_sub)
+        print(f"NR Gate     : #1 = {c1}/{len(nr_sub)} ({100.0*c1/len(nr_sub):.1f}%, stage>=40%/exp>=50%), Top-3 = {c3}/{len(nr_sub)} ({100.0*c3/len(nr_sub):.1f}%, stage>=70%/exp>=85%), Worst = #{worst} (stage<=#5/exp<=#4)")
     total = len(rows)
     if total:
         n1 = sum(1 for r in rows if r[3] == 1)

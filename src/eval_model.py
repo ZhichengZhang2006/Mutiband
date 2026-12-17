@@ -10,7 +10,7 @@ import torch
 
 from src.data_cache import CachedPairs, sha256_file, verify_manifests
 from src.metrics import load_lpips, mambacue_metrics, nr_metrics, paired_metrics, profile_model
-from src.models import DMOBNet
+from src.models import build_model
 
 METRICS = ("psnr", "ssim", "mse", "uciqe", "uiqm", "lpips_vgg", "deltae00", "entropy", "ssim5", "uciqe_m", "uiqm_m")
 
@@ -34,6 +34,7 @@ def evaluate_checkpoint(
     split_sha_json: Path = Path("baseline_a0/split_sha256.json"),
     device: torch.device = None,
     smoke: bool = False,
+    split: str = "test",
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     if device is None:
@@ -42,18 +43,18 @@ def evaluate_checkpoint(
     hashes = verify_manifests(manifests_dir, split_sha_json, [dataset])
     ckpt = torch.load(checkpoint_path, map_location="cpu")
     model_kwargs = ckpt["model_kwargs"]
-    model = DMOBNet(**model_kwargs).to(device).eval()
+    model = build_model(model_kwargs).to(device).eval()
     model.load_state_dict(ckpt["model"], strict=True)
 
     eff = profile_model(model, device, size=256)
     lpips_fn = load_lpips(device)
 
-    manifest = manifests_dir / dataset / "test.csv"
+    manifest = manifests_dir / dataset / f"{split}.csv"
     with manifest.open(encoding="utf-8", newline="") as f:
         ids = [r["id"] for r in csv.DictReader(f)]
-    data = CachedPairs(dataset, "test", cache_root=cache_root)
+    data = CachedPairs(dataset, split, cache_root=cache_root)
     if len(data) != len(ids):
-        raise ValueError(f"Test cache count {len(data)} != manifest count {len(ids)}")
+        raise ValueError(f"{split} cache count {len(data)} != manifest count {len(ids)}")
     if smoke:
         ids = ids[:4]
 
@@ -91,7 +92,8 @@ def evaluate_checkpoint(
         "dataset": dataset,
         "checkpoint_path": str(checkpoint_path),
         "checkpoint_sha256": sha256_file(checkpoint_path),
-        "test_manifest_sha256": hashes[dataset]["test"],
+        "split": split,
+        "test_manifest_sha256": hashes[dataset][split],
         "test_count": len(records),
         "best_epoch": ckpt.get("epoch"),
         "val_psnr": ckpt.get("val_psnr"),
@@ -102,7 +104,7 @@ def evaluate_checkpoint(
         "per_image_sha256": sha256_file(out_dir / "per_image.csv"),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"[{dataset}] TEST ({len(records)} imgs) | " + " | ".join(f"{k}={mean_scores[k]:.5f}" for k in ("psnr", "ssim", "mse", "uciqe", "uiqm", "lpips_vgg")), flush=True)
+    print(f"[{dataset}] {split.upper()} ({len(records)} imgs) | " + " | ".join(f"{k}={mean_scores[k]:.5f}" for k in ("psnr", "ssim", "mse", "uciqe", "uiqm", "lpips_vgg")), flush=True)
     return summary
 
 
@@ -114,6 +116,7 @@ def main():
     p.add_argument("--cache-root", type=Path, default=Path("cache"))
     p.add_argument("--manifests-dir", type=Path, default=Path("manifests"))
     p.add_argument("--split-sha", type=Path, default=Path("baseline_a0/split_sha256.json"))
+    p.add_argument("--split", default="test", choices=("val", "test"))
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args()
     evaluate_checkpoint(
@@ -124,6 +127,7 @@ def main():
         manifests_dir=args.manifests_dir,
         split_sha_json=args.split_sha,
         smoke=args.smoke,
+        split=args.split,
     )
 
 
