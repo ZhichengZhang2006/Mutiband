@@ -1,4 +1,4 @@
-"""Clean, principled 5-term loss for CRGNet: Pixel (PSNR+MSE) + MS-SSIM + Spectral FFT + Multi-VGG/Lab + Reliability."""
+"""Clean, principled 5-term loss for CRGNet v13: Pixel (PSNR+MSE) + MS-SSIM + Spectral FFT + VGG/Lab + Reliability/Bilateral."""
 
 import torch
 from torch import nn
@@ -9,6 +9,7 @@ from src.losses.phase_op_loss import (
     fourier_amp_phase_loss,
     local_ssim_5,
     rgb_to_lab_norm,
+    trusted_edge_loss,
 )
 
 
@@ -17,27 +18,30 @@ class CRGLoss(nn.Module):
 
     Terms:
         1. Pixel fidelity:     Charbonnier + w_mse * MSE + w_log_mse * log(per-image MSE + eps)
-                               (simultaneously aligns mean MSE on hard scenes & dB PSNR on clean scenes).
-        2. Multi-scale SSIM:   0.4*(1 - SSIM_5) + 0.6*(1 - SSIM_11).
+                               (balanced for both low mean MSE on hard scenes & high PSNR on clean scenes).
+        2. Multi-scale SSIM:   0.4*(1 - SSIM_5) + 0.6*(1 - SSIM_11) + w_edge * trusted_edge.
         3. Spectral FFT:       orthogonal RFFT amplitude + weighted phase consistency.
-        4. Perceptual + Lab:   multi-layer VGG16 (relu1_2, relu2_2, relu3_3) L1 + CIELab L1.
-        5. Reliability & Base: self-supervised channel reliability alignment r*(x) = exp(-gamma * avg11(|I - J|))
-                               + smooth TV on r(x) + smooth radiometric base supervision on I_color.
+        4. Perceptual + Lab:   VGG16 relu3_3 perceptual L1 + CIELab color L1.
+        5. Reliability & Rad:  self-supervised channel reliability alignment r*(x) = exp(-gamma * avg11(|I - J|))
+                               + smooth TV on r(x) + radiometric bilateral base J_rad supervision
+                               + iso-depth spatial TV on 3D bilateral grids.
     """
 
     def __init__(
         self,
         w_charb: float = 1.5,
         w_mse: float = 5.0,
-        w_log_mse: float = 0.35,
+        w_log_mse: float = 0.12,
         log_eps: float = 1e-3,
-        w_ssim: float = 0.8,
-        w_fft: float = 0.05,
-        w_perc: float = 0.06,
-        w_lab: float = 0.20,
+        w_ssim: float = 2.0,
+        w_edge: float = 0.3,
+        w_fft: float = 0.06,
+        w_perc: float = 0.05,
+        w_lab: float = 0.25,
         w_rel: float = 0.20,
-        w_color: float = 0.20,
+        w_rad: float = 0.25,
         w_rel_tv: float = 0.01,
+        w_op_tv: float = 0.01,
         rel_gamma: float = 4.0,
     ):
         super().__init__()
@@ -46,12 +50,14 @@ class CRGLoss(nn.Module):
         self.w_log_mse = w_log_mse
         self.log_eps = log_eps
         self.w_ssim = w_ssim
+        self.w_edge = w_edge
         self.w_fft = w_fft
         self.w_perc = w_perc
         self.w_lab = w_lab
         self.w_rel = w_rel
-        self.w_color = w_color
+        self.w_rad = w_rad
         self.w_rel_tv = w_rel_tv
+        self.w_op_tv = w_op_tv
         self.rel_gamma = rel_gamma
 
         self.ssim11 = GaussianSSIM11(3)
@@ -86,18 +92,6 @@ class CRGLoss(nn.Module):
     def _avg11(t: torch.Tensor) -> torch.Tensor:
         return F.avg_pool2d(F.pad(t, (5, 5, 5, 5), mode="replicate"), 11, stride=1)
 
-    def _vgg_multi(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        p = (pred.clamp(0.0, 1.0) - self.vgg_mean) / self.vgg_std
-        t = (target - self.vgg_mean) / self.vgg_std
-        loss = 0.0
-        for idx, layer in enumerate(self.vgg):
-            p = layer(p)
-            with torch.no_grad():
-                t = layer(t)
-            if idx in (3, 8, 15):
-                loss = loss + F.l1_loss(p, t)
-        return loss / 3.0
-
     def forward(self, pred: torch.Tensor, target: torch.Tensor, raw: torch.Tensor, aux: dict = None) -> torch.Tensor:
         pf = pred.float()
         tf = target.float()
@@ -111,21 +105,27 @@ class CRGLoss(nn.Module):
             per_img_mse = err.square().mean(dim=(1, 2, 3))
             loss = loss + self.w_log_mse * torch.log(per_img_mse + self.log_eps).mean()
 
+        pc = pf.clamp(0.0, 1.0)
         if self.w_ssim > 0.0:
-            pc = pf.clamp(0.0, 1.0)
             l_s5 = 1.0 - local_ssim_5(pc, tf)
             l_s11 = 1.0 - self.ssim11(pc, tf)
             loss = loss + self.w_ssim * (0.4 * l_s5 + 0.6 * l_s11)
+        if self.w_edge > 0.0:
+            loss = loss + self.w_edge * trusted_edge_loss(pf, tf, rf)
 
         if self.w_fft > 0.0:
             l_amp, l_phase = fourier_amp_phase_loss(pf, tf)
             loss = loss + self.w_fft * (l_amp + l_phase)
 
         if self.w_lab > 0.0:
-            loss = loss + self.w_lab * F.l1_loss(rgb_to_lab_norm(pf), rgb_to_lab_norm(tf))
+            loss = loss + self.w_lab * F.l1_loss(rgb_to_lab_norm(pc), rgb_to_lab_norm(tf))
 
         if self.vgg is not None and self.w_perc > 0.0:
-            loss = loss + self.w_perc * self._vgg_multi(pf, tf)
+            pn = (pc - self.vgg_mean) / self.vgg_std
+            tn = (tf - self.vgg_mean) / self.vgg_std
+            with torch.no_grad():
+                ft = self.vgg(tn)
+            loss = loss + self.w_perc * F.l1_loss(self.vgg(pn), ft)
 
         if aux is not None:
             r_map = aux.get("r_map")
@@ -138,8 +138,20 @@ class CRGLoss(nn.Module):
                     tv = r_map.float().diff(dim=-1).abs().mean() + r_map.float().diff(dim=-2).abs().mean()
                     loss = loss + self.w_rel_tv * tv
 
-            i_color = aux.get("i_color")
-            if i_color is not None and self.w_color > 0.0:
-                loss = loss + self.w_color * self._charb(i_color.float(), tf)
+            j_rad = aux.get("j_rad")
+            if j_rad is not None and self.w_rad > 0.0:
+                jr = j_rad.float()
+                loss = loss + self.w_rad * (self._charb(jr, tf) + 2.0 * F.mse_loss(jr, tf))
+
+            if self.w_op_tv > 0.0:
+                op_tv = 0.0
+                cnt = 0
+                for k in ("grid_lum", "grid_rel"):
+                    g = aux.get(k)
+                    if g is not None:
+                        op_tv = op_tv + g.float().diff(dim=-1).abs().mean() + g.float().diff(dim=-2).abs().mean()
+                        cnt += 1
+                if cnt > 0:
+                    loss = loss + self.w_op_tv * (op_tv / cnt)
 
         return loss
