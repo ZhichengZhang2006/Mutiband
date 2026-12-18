@@ -100,7 +100,7 @@ def train(args):
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     torch.set_num_threads(2)
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
@@ -433,20 +433,20 @@ def train(args):
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp-name", default="crgnet_v14")
+    p.add_argument("--exp-name", default="crgnet_v15")
     p.add_argument("--dataset", required=True, choices=("UIEB", "LSUI", "UFO", "EUVP-s", "EUVP-d"))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--epochs", type=int, default=160)
-    p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=8e-4)
     p.add_argument("--min-lr", type=float, default=1.5e-5)
-    p.add_argument("--weight-decay", type=float, default=2e-4)
+    p.add_argument("--weight-decay", type=float, default=5e-4)
     p.add_argument("--warmup-epochs", type=int, default=5)
     p.add_argument("--ema-decay", type=float, default=0.997)
     p.add_argument("--aug", action="store_true", default=True)
     p.add_argument("--no-aug", dest="aug", action="store_false")
-    p.add_argument("--crop-prob", type=float, default=0.35)
-    p.add_argument("--crop-min-scale", type=float, default=0.80)
+    p.add_argument("--crop-prob", type=float, default=0.40)
+    p.add_argument("--crop-min-scale", type=float, default=0.78)
     p.add_argument("--mixup-prob", type=float, default=0.0)
     p.add_argument("--cutmix-prob", type=float, default=0.0)
     p.add_argument("--aug-stop-frac", type=float, default=0.80)
@@ -455,7 +455,7 @@ def parse_args():
     p.add_argument("--val-ssim-weight", type=float, default=10.0)
     p.add_argument("--val-mse-weight", type=float, default=0.003)
 
-    # Architecture (CRGNet v14 <= 0.98M default)
+    # Architecture (CRGNet v15 <= 0.98M default)
     p.add_argument("--c0", type=int, default=28)
     p.add_argument("--c1", type=int, default=52)
     p.add_argument("--c2", type=int, default=84)
@@ -466,10 +466,10 @@ def parse_args():
     p.add_argument("--ref-blocks", type=int, default=2)
     p.add_argument("--film-dim", type=int, default=32)
     p.add_argument("--cre-hidden", type=int, default=24)
-    p.add_argument("--bilat-width", type=int, default=44)
+    p.add_argument("--bilat-width", type=int, default=56)
     p.add_argument("--num-bins", type=int, default=8)
     p.add_argument("--ffn-expand", type=int, default=1)
-    p.add_argument("--drop-path", type=float, default=0.03)
+    p.add_argument("--drop-path", type=float, default=0.05)
     p.add_argument("--delta-scale", type=float, default=1.0)
     p.add_argument("--no-cre", action="store_true")
     p.add_argument("--no-bilateral", action="store_true")
@@ -478,11 +478,11 @@ def parse_args():
     p.add_argument("--no-coarse-fft", action="store_true")
 
     # Clean 5-term CRGLoss weights
-    p.add_argument("--w-charb", type=float, default=1.2)
+    p.add_argument("--w-charb", type=float, default=1.5)
     p.add_argument("--w-mse", type=float, default=5.0)
-    p.add_argument("--w-log-mse", type=float, default=0.08)
+    p.add_argument("--w-log-mse", type=float, default=0.10)
     p.add_argument("--log-eps", type=float, default=1e-3)
-    p.add_argument("--w-ssim", type=float, default=1.2)
+    p.add_argument("--w-ssim", type=float, default=1.8)
     p.add_argument("--w-edge", type=float, default=0.0)
     p.add_argument("--w-fft", type=float, default=0.06)
     p.add_argument("--w-perc", type=float, default=0.055)
