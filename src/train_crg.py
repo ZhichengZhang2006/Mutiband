@@ -98,7 +98,11 @@ def build_lr_lambda(epochs: int, warmup_epochs: int, min_ratio: float):
 def train(args):
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    torch.set_num_threads(4)
+    torch.set_num_threads(2)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     verify_manifests(args.manifests_dir, args.split_sha, [args.dataset])
     seed_all(args.seed)
@@ -120,6 +124,7 @@ def train(args):
         "num_bins": args.num_bins,
         "ffn_expand": args.ffn_expand,
         "drop_path": args.drop_path,
+        "delta_scale": args.delta_scale,
         "use_cre": not args.no_cre,
         "use_bilateral": not args.no_bilateral,
         "use_rcr": not args.no_rcr,
@@ -193,8 +198,31 @@ def train(args):
         steps_per_epoch = min(steps_per_epoch, 4)
         aug_stop_epoch = 1
 
+    start_epoch = 1
     global_step = 0
-    for epoch in range(1, args.epochs + 1):
+    resume_ckpt = run_dir / "last.pt"
+    if args.resume and resume_ckpt.is_file():
+        ck = torch.load(resume_ckpt, map_location="cpu")
+        if ck.get("model_kwargs") == model_kwargs and "optimizer" in ck:
+            model.load_state_dict(ck["model"], strict=True)
+            if "ema_model" in ck:
+                ema_model.load_state_dict(ck["ema_model"], strict=True)
+            optimizer.load_state_dict(ck["optimizer"])
+            if "scheduler" in ck:
+                scheduler.load_state_dict(ck["scheduler"])
+            start_epoch = int(ck.get("epoch", 0)) + 1
+            global_step = int(ck.get("global_step", 0))
+            best_raw_score = float(ck.get("best_raw_score", -1e9))
+            best_ema_score = float(ck.get("best_ema_score", -1e9))
+            best_overall_score = float(ck.get("best_overall_score", -1e9))
+            history = list(ck.get("history", []))
+            print(
+                f"[RESUME {args.exp_name}/{args.dataset}/s{args.seed}] "
+                f"resuming from epoch {start_epoch}/{args.epochs} (best={best_overall_score:.4f})",
+                flush=True,
+            )
+
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
         perm = rng.permutation(n_train)
@@ -329,6 +357,28 @@ def train(args):
                 "seconds": round(train_sec, 2),
             }
         )
+        if epoch % 5 == 0 or epoch == args.epochs:
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "best_raw_score": best_raw_score,
+                    "best_ema_score": best_ema_score,
+                    "best_overall_score": best_overall_score,
+                    "history": history,
+                    "model_kwargs": model_kwargs,
+                    "model": model.state_dict(),
+                    "ema_model": ema_model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                },
+                run_dir / "last.pt",
+            )
+            with (run_dir / "history.csv").open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(history[0]))
+                writer.writeheader()
+                writer.writerows(history)
+
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
             print(
                 f"[{args.dataset} ep {epoch:03d}/{args.epochs:03d}] loss={avg_loss:.4f} | "
@@ -337,19 +387,11 @@ def train(args):
                 flush=True,
             )
 
-    torch.save(
-        {
-            "epoch": args.epochs,
-            "model_kwargs": model_kwargs,
-            "model": model.state_dict(),
-            "ema_model": ema_model.state_dict(),
-        },
-        run_dir / "last.pt",
-    )
-    with (run_dir / "history.csv").open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(history[0]))
-        writer.writeheader()
-        writer.writerows(history)
+    if history:
+        with (run_dir / "history.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(history[0]))
+            writer.writeheader()
+            writer.writerows(history)
 
     # Always evaluate exact independent VAL metrics for candidate screening
     evaluate_checkpoint(
@@ -391,20 +433,20 @@ def train(args):
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp-name", default="crgnet_v13")
+    p.add_argument("--exp-name", default="crgnet_v14")
     p.add_argument("--dataset", required=True, choices=("UIEB", "LSUI", "UFO", "EUVP-s", "EUVP-d"))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--epochs", type=int, default=160)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--min-lr", type=float, default=1.5e-5)
-    p.add_argument("--weight-decay", type=float, default=8e-4)
+    p.add_argument("--weight-decay", type=float, default=2e-4)
     p.add_argument("--warmup-epochs", type=int, default=5)
     p.add_argument("--ema-decay", type=float, default=0.997)
     p.add_argument("--aug", action="store_true", default=True)
     p.add_argument("--no-aug", dest="aug", action="store_false")
-    p.add_argument("--crop-prob", type=float, default=0.45)
-    p.add_argument("--crop-min-scale", type=float, default=0.75)
+    p.add_argument("--crop-prob", type=float, default=0.35)
+    p.add_argument("--crop-min-scale", type=float, default=0.80)
     p.add_argument("--mixup-prob", type=float, default=0.0)
     p.add_argument("--cutmix-prob", type=float, default=0.0)
     p.add_argument("--aug-stop-frac", type=float, default=0.80)
@@ -413,21 +455,22 @@ def parse_args():
     p.add_argument("--val-ssim-weight", type=float, default=10.0)
     p.add_argument("--val-mse-weight", type=float, default=0.003)
 
-    # Architecture (CRGNet v13 <= 1.0M default)
-    p.add_argument("--c0", type=int, default=24)
-    p.add_argument("--c1", type=int, default=44)
-    p.add_argument("--c2", type=int, default=72)
-    p.add_argument("--c3", type=int, default=96)
+    # Architecture (CRGNet v14 <= 0.98M default)
+    p.add_argument("--c0", type=int, default=28)
+    p.add_argument("--c1", type=int, default=52)
+    p.add_argument("--c2", type=int, default=84)
+    p.add_argument("--c3", type=int, default=116)
     p.add_argument("--enc-blocks", type=str, default="2,2,2")
     p.add_argument("--mid-blocks", type=int, default=2)
     p.add_argument("--dec-blocks", type=str, default="2,2,2")
-    p.add_argument("--ref-blocks", type=int, default=1)
+    p.add_argument("--ref-blocks", type=int, default=2)
     p.add_argument("--film-dim", type=int, default=32)
     p.add_argument("--cre-hidden", type=int, default=24)
-    p.add_argument("--bilat-width", type=int, default=56)
+    p.add_argument("--bilat-width", type=int, default=44)
     p.add_argument("--num-bins", type=int, default=8)
     p.add_argument("--ffn-expand", type=int, default=1)
-    p.add_argument("--drop-path", type=float, default=0.06)
+    p.add_argument("--drop-path", type=float, default=0.03)
+    p.add_argument("--delta-scale", type=float, default=1.0)
     p.add_argument("--no-cre", action="store_true")
     p.add_argument("--no-bilateral", action="store_true")
     p.add_argument("--no-rcr", action="store_true")
@@ -435,15 +478,15 @@ def parse_args():
     p.add_argument("--no-coarse-fft", action="store_true")
 
     # Clean 5-term CRGLoss weights
-    p.add_argument("--w-charb", type=float, default=1.5)
+    p.add_argument("--w-charb", type=float, default=1.2)
     p.add_argument("--w-mse", type=float, default=5.0)
-    p.add_argument("--w-log-mse", type=float, default=0.12)
+    p.add_argument("--w-log-mse", type=float, default=0.08)
     p.add_argument("--log-eps", type=float, default=1e-3)
-    p.add_argument("--w-ssim", type=float, default=2.0)
-    p.add_argument("--w-edge", type=float, default=0.3)
+    p.add_argument("--w-ssim", type=float, default=1.2)
+    p.add_argument("--w-edge", type=float, default=0.0)
     p.add_argument("--w-fft", type=float, default=0.06)
-    p.add_argument("--w-perc", type=float, default=0.05)
-    p.add_argument("--w-lab", type=float, default=0.25)
+    p.add_argument("--w-perc", type=float, default=0.055)
+    p.add_argument("--w-lab", type=float, default=0.30)
     p.add_argument("--w-rel", type=float, default=0.20)
     p.add_argument("--w-rad", type=float, default=0.25)
     p.add_argument("--w-rel-tv", type=float, default=0.01)
@@ -461,6 +504,7 @@ def parse_args():
     p.add_argument("--nr-datasets", nargs="+", default=["CH60", "U45", "EUVP"])
     p.add_argument("--save-nr-preds", action="store_true")
     p.add_argument("--eval-test", action="store_true")
+    p.add_argument("--resume", action="store_true")
     p.add_argument("--smoke", action="store_true")
     return p.parse_args()
 

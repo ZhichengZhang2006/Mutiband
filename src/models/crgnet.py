@@ -528,10 +528,11 @@ class AdaptiveStrengthHead(nn.Module):
     and contrast recovery without noise amplification or over-saturation.
     """
 
-    def __init__(self, in_ch: int, use_aesc: bool = True, use_cre: bool = True):
+    def __init__(self, in_ch: int, use_aesc: bool = True, use_cre: bool = True, delta_scale: float = 1.0):
         super().__init__()
         self.use_aesc = use_aesc
         self.use_cre = use_cre
+        self.delta_scale = float(delta_scale)
         self.detail_head = nn.Sequential(
             nn.Conv2d(in_ch, in_ch, 3, padding=1, groups=in_ch),
             nn.SiLU(inplace=True),
@@ -548,7 +549,7 @@ class AdaptiveStrengthHead(nn.Module):
                 nn.Conv2d(max(in_ch // 2, 12), 3, 1),
             )
             nn.init.normal_(self.gate_head[-1].weight, std=1e-3)
-            nn.init.constant_(self.gate_head[-1].bias, -0.5)  # conservative init g_enh ~ 0.38
+            nn.init.zeros_(self.gate_head[-1].bias)  # balanced init g_enh ~ 0.50
 
     def forward(
         self,
@@ -559,36 +560,37 @@ class AdaptiveStrengthHead(nn.Module):
     ):
         delta = self.detail_head(feat).float()
         if not self.use_aesc:
-            return j_rad.float() + 0.5 * delta.tanh(), None
+            return j_rad.float() + self.delta_scale * delta.tanh(), None
 
         gate_parts = [feat]
         if self.use_cre and r0 is not None:
             gate_parts.append((1.0 - r0).to(feat.dtype))
             gate_parts.append(loc_sigma.to(feat.dtype))
         g_enh = torch.sigmoid(self.gate_head(torch.cat(gate_parts, dim=1)).float())
-        out = j_rad.float() + g_enh * (0.6 * delta.tanh())
+        out = j_rad.float() + g_enh * (self.delta_scale * delta.tanh())
         return out, g_enh
 
 
 class CRGNet(nn.Module):
-    """Unified Channel-Reliability-Guided Bilateral-Spectral Network (~0.84M params, ~4.7 GMACs)."""
+    """Unified Channel-Reliability-Guided Bilateral-Spectral Network (~0.95M params, ~6.7 GMACs)."""
 
     def __init__(
         self,
-        c0: int = 24,
-        c1: int = 44,
-        c2: int = 72,
-        c3: int = 96,
+        c0: int = 28,
+        c1: int = 52,
+        c2: int = 84,
+        c3: int = 116,
         enc_blocks=(2, 2, 2),
         mid_blocks: int = 2,
         dec_blocks=(2, 2, 2),
-        ref_blocks: int = 1,
+        ref_blocks: int = 2,
         film_dim: int = 32,
         cre_hidden: int = 24,
-        bilat_width: int = 56,
+        bilat_width: int = 44,
         num_bins: int = 8,
         ffn_expand: int = 1,
-        drop_path: float = 0.06,
+        drop_path: float = 0.03,
+        delta_scale: float = 1.0,
         use_cre: bool = True,
         use_bilateral: bool = True,
         use_rcr: bool = True,
@@ -662,7 +664,7 @@ class CRGNet(nn.Module):
         self.dec0 = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr, dp) for dp in dp_dec0])
 
         self.refine = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr, 0.0) for _ in range(ref_blocks)])
-        self.aesc = AdaptiveStrengthHead(c0, use_aesc=use_aesc, use_cre=use_cre)
+        self.aesc = AdaptiveStrengthHead(c0, use_aesc=use_aesc, use_cre=use_cre, delta_scale=delta_scale)
 
     @staticmethod
     def _run_stage(blocks: nn.ModuleList, x: torch.Tensor, r_s: torch.Tensor, w_emb: torch.Tensor) -> torch.Tensor:

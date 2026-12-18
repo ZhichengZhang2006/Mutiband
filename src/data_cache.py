@@ -1,4 +1,4 @@
-"""Cached paired dataset loader with optional D4 geometric augmentations."""
+"""Cached paired dataset loader with fast GPU-native D4 geometric augmentations."""
 
 import hashlib
 import json
@@ -32,49 +32,89 @@ def verify_manifests(manifests_dir: Path, split_sha_json: Path, datasets):
 
 
 class CachedPairs:
-    def __init__(self, dataset: str, split: str, cache_root: Path = Path("cache")):
+    def __init__(self, dataset: str, split: str, cache_root: Path = Path("cache"), preload: bool = True):
         folder = cache_root / dataset
-        self.inputs = np.load(folder / f"{split}_input.npy", mmap_mode="r")
-        self.targets = np.load(folder / f"{split}_target.npy", mmap_mode="r")
+        inp_np = np.load(folder / f"{split}_input.npy", mmap_mode="r")
+        tgt_np = np.load(folder / f"{split}_target.npy", mmap_mode="r")
+        if preload and inp_np.nbytes <= 1_500_000_000:
+            # Keep uint8 CHW tensors in RAM for near-zero CPU overhead under shared-host contention
+            self.inputs_t = torch.from_numpy(np.ascontiguousarray(inp_np)).permute(0, 3, 1, 2).contiguous()
+            self.targets_t = torch.from_numpy(np.ascontiguousarray(tgt_np)).permute(0, 3, 1, 2).contiguous()
+            self.inputs = None
+            self.targets = None
+            self._len = int(self.inputs_t.shape[0])
+        else:
+            self.inputs_t = None
+            self.targets_t = None
+            self.inputs = inp_np
+            self.targets = tgt_np
+            self._len = int(len(inp_np))
 
     def __len__(self) -> int:
-        return len(self.inputs)
+        return self._len
 
-    def batch(self, indices, device: torch.device, rng: np.random.Generator = None, aug: bool = False, crop_prob: float = 0.0, crop_min_scale: float = 0.75):
-        inp = np.array(self.inputs[indices], copy=True)
-        tgt = np.array(self.targets[indices], copy=True)
+    def batch(
+        self,
+        indices,
+        device: torch.device,
+        rng: np.random.Generator = None,
+        aug: bool = False,
+        crop_prob: float = 0.0,
+        crop_min_scale: float = 0.75,
+    ):
+        if self.inputs_t is not None:
+            idx_t = torch.as_tensor(indices, dtype=torch.long)
+            inp_t = self.inputs_t.index_select(0, idx_t).to(device, non_blocking=True).float().div_(255.0)
+            tgt_t = self.targets_t.index_select(0, idx_t).to(device, non_blocking=True).float().div_(255.0)
+        else:
+            inp = np.ascontiguousarray(self.inputs[indices])
+            tgt = np.ascontiguousarray(self.targets[indices])
+            inp_t = torch.from_numpy(inp).permute(0, 3, 1, 2).to(device, non_blocking=True).float().div_(255.0)
+            tgt_t = torch.from_numpy(tgt).permute(0, 3, 1, 2).to(device, non_blocking=True).float().div_(255.0)
 
         if aug and rng is not None:
-            for i in range(len(indices)):
-                if rng.random() < 0.5:
-                    inp[i] = inp[i, :, ::-1, :]
-                    tgt[i] = tgt[i, :, ::-1, :]
-                if rng.random() < 0.5:
-                    inp[i] = inp[i, ::-1, :, :]
-                    tgt[i] = tgt[i, ::-1, :, :]
-                k = int(rng.integers(0, 4))
+            b, _, h, w = inp_t.shape
+            hflips = rng.random(b) < 0.5
+            vflips = rng.random(b) < 0.5
+            rots = rng.integers(0, 4, size=b)
+            # Vectorized fast GPU flips/rotations
+            for i in range(b):
+                if hflips[i]:
+                    inp_t[i] = torch.flip(inp_t[i], dims=(-1,))
+                    tgt_t[i] = torch.flip(tgt_t[i], dims=(-1,))
+                if vflips[i]:
+                    inp_t[i] = torch.flip(inp_t[i], dims=(-2,))
+                    tgt_t[i] = torch.flip(tgt_t[i], dims=(-2,))
+                k = int(rots[i])
                 if k:
-                    inp[i] = np.rot90(inp[i], k, axes=(0, 1))
-                    tgt[i] = np.rot90(tgt[i], k, axes=(0, 1))
+                    inp_t[i] = torch.rot90(inp_t[i], k, dims=(-2, -1))
+                    tgt_t[i] = torch.rot90(tgt_t[i], k, dims=(-2, -1))
+
+            if crop_prob > 0.0:
+                for i in range(b):
+                    if rng.random() < crop_prob:
+                        scale = float(rng.uniform(crop_min_scale, 1.0))
+                        cs = max(64, int(round(min(h, w) * scale)))
+                        if cs < h and cs < w:
+                            y0 = int(rng.integers(0, h - cs + 1))
+                            x0 = int(rng.integers(0, w - cs + 1))
+                            inp_t[i : i + 1] = F.interpolate(
+                                inp_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs],
+                                size=(h, w),
+                                mode="bilinear",
+                                align_corners=False,
+                            )
+                            tgt_t[i : i + 1] = F.interpolate(
+                                tgt_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs],
+                                size=(h, w),
+                                mode="bilinear",
+                                align_corners=False,
+                            )
         elif rng is not None:
             flips = rng.random(len(indices)) < 0.5
-            if np.any(flips):
-                inp[flips] = inp[flips, :, ::-1, :]
-                tgt[flips] = tgt[flips, :, ::-1, :]
-
-        inp_t = torch.from_numpy(np.ascontiguousarray(inp)).permute(0, 3, 1, 2).to(device).float().div_(255.0)
-        tgt_t = torch.from_numpy(np.ascontiguousarray(tgt)).permute(0, 3, 1, 2).to(device).float().div_(255.0)
-
-        if aug and rng is not None and crop_prob > 0.0:
-            _, _, h, w = inp_t.shape
-            for i in range(len(indices)):
-                if rng.random() < crop_prob:
-                    scale = float(rng.uniform(crop_min_scale, 1.0))
-                    cs = max(64, int(round(min(h, w) * scale)))
-                    if cs < h and cs < w:
-                        y0 = int(rng.integers(0, h - cs + 1))
-                        x0 = int(rng.integers(0, w - cs + 1))
-                        inp_t[i : i + 1] = F.interpolate(inp_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs], size=(h, w), mode="bilinear", align_corners=False)
-                        tgt_t[i : i + 1] = F.interpolate(tgt_t[i : i + 1, :, y0 : y0 + cs, x0 : x0 + cs], size=(h, w), mode="bilinear", align_corners=False)
+            for i, f in enumerate(flips):
+                if f:
+                    inp_t[i] = torch.flip(inp_t[i], dims=(-1,))
+                    tgt_t[i] = torch.flip(tgt_t[i], dims=(-1,))
 
         return inp_t, tgt_t
