@@ -286,10 +286,12 @@ class ReliabilityBilateralField(nn.Module):
             nn.Conv2d(width, width, 1),
             nn.SiLU(inplace=True),
         )
-        self.b1 = self._make_coarse_block(width)
+        self.b1 = self._make_coarse_block(width, dilation=1)
         self.b2 = self._make_coarse_block(width, dilation=2)
+        self.b3 = self._make_coarse_block(width, dilation=4)
         self.cond1 = ReliabilityConditioner(width, film_dim, use_reliability=use_cre)
         self.cond2 = ReliabilityConditioner(width, film_dim, use_reliability=use_cre)
+        self.cond3 = ReliabilityConditioner(width, film_dim, use_reliability=use_cre)
         self.coarse_fft = CoarseFFTBlock(width) if use_coarse_fft else nn.Identity()
 
         # Global radiometric residual from water stats w_emb
@@ -374,6 +376,7 @@ class ReliabilityBilateralField(nn.Module):
         h = h + self.b1(self.cond1(h, r4, w_emb))
         h = self.coarse_fft(h)
         h = h + self.b2(self.cond2(h, r4, w_emb))
+        h = h + self.b3(self.cond3(h, r4, w_emb))
 
         b, _, gh, gw = h.shape
         grid_lum = self.head_lum(h).float().view(b, self.op_ch, self.num_bins, gh, gw)
@@ -549,7 +552,7 @@ class AdaptiveStrengthHead(nn.Module):
                 nn.Conv2d(max(in_ch // 2, 12), 3, 1),
             )
             nn.init.normal_(self.gate_head[-1].weight, std=1e-3)
-            nn.init.zeros_(self.gate_head[-1].bias)  # balanced init g_enh ~ 0.50
+            nn.init.constant_(self.gate_head[-1].bias, -0.5)  # disciplined init g_enh ~ 0.38
 
     def forward(
         self,
@@ -572,25 +575,25 @@ class AdaptiveStrengthHead(nn.Module):
 
 
 class CRGNet(nn.Module):
-    """Unified Channel-Reliability-Guided Bilateral-Spectral Network (~0.95M params, ~6.7 GMACs)."""
+    """Unified Channel-Reliability-Guided Bilateral-Spectral Network (~0.78M params, ~5.1 GMACs)."""
 
     def __init__(
         self,
-        c0: int = 28,
-        c1: int = 52,
-        c2: int = 84,
-        c3: int = 116,
+        c0: int = 24,
+        c1: int = 48,
+        c2: int = 76,
+        c3: int = 104,
         enc_blocks=(2, 2, 2),
         mid_blocks: int = 2,
         dec_blocks=(2, 2, 2),
-        ref_blocks: int = 2,
+        ref_blocks: int = 1,
         film_dim: int = 32,
         cre_hidden: int = 24,
         bilat_width: int = 56,
         num_bins: int = 8,
         ffn_expand: int = 1,
-        drop_path: float = 0.05,
-        delta_scale: float = 1.0,
+        drop_path: float = 0.04,
+        delta_scale: float = 0.65,
         use_cre: bool = True,
         use_bilateral: bool = True,
         use_rcr: bool = True,

@@ -141,7 +141,10 @@ class CRGLoss(nn.Module):
             j_rad = aux.get("j_rad")
             if j_rad is not None and self.w_rad > 0.0:
                 jr = j_rad.float()
-                loss = loss + self.w_rad * (self._charb(jr, tf) + 2.0 * F.mse_loss(jr, tf))
+                jrc = jr.clamp(0.0, 1.0)
+                loss = loss + self.w_rad * (
+                    self._charb(jr, tf) + 3.0 * F.mse_loss(jr, tf) + 0.5 * (1.0 - self.ssim11(jrc, tf))
+                )
 
             if self.w_op_tv > 0.0:
                 op_tv = 0.0
