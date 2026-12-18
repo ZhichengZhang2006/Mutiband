@@ -117,6 +117,7 @@ def train(args):
         "film_dim": args.film_dim,
         "cre_hidden": args.cre_hidden,
         "ffn_expand": args.ffn_expand,
+        "drop_path": args.drop_path,
         "use_cre": not args.no_cre,
         "use_rcr": not args.no_rcr,
         "use_aesc": not args.no_aesc,
@@ -139,12 +140,14 @@ def train(args):
     criterion = CRGLoss(
         w_charb=args.w_charb,
         w_mse=args.w_mse,
+        w_log_mse=args.w_log_mse,
+        log_eps=args.log_eps,
         w_ssim=args.w_ssim,
         w_fft=args.w_fft,
         w_perc=args.w_perc,
         w_lab=args.w_lab,
         w_rel=args.w_rel,
-        w_phys=args.w_phys,
+        w_color=args.w_color,
         w_rel_tv=args.w_rel_tv,
         rel_gamma=args.rel_gamma,
     ).to(device)
@@ -383,27 +386,27 @@ def train(args):
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp-name", default="crgnet_v11")
+    p.add_argument("--exp-name", default="crgnet_v12")
     p.add_argument("--dataset", required=True, choices=("UIEB", "LSUI", "UFO", "EUVP-s", "EUVP-d"))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--lr", type=float, default=4e-4)
     p.add_argument("--min-lr", type=float, default=1e-5)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--weight-decay", type=float, default=3e-4)
     p.add_argument("--warmup-epochs", type=int, default=5)
-    p.add_argument("--ema-decay", type=float, default=0.998)
+    p.add_argument("--ema-decay", type=float, default=0.996)
     p.add_argument("--aug", action="store_true", default=True)
     p.add_argument("--no-aug", dest="aug", action="store_false")
     p.add_argument("--crop-prob", type=float, default=0.35)
     p.add_argument("--crop-min-scale", type=float, default=0.80)
-    p.add_argument("--mixup-prob", type=float, default=0.10)
-    p.add_argument("--cutmix-prob", type=float, default=0.10)
+    p.add_argument("--mixup-prob", type=float, default=0.0)
+    p.add_argument("--cutmix-prob", type=float, default=0.0)
     p.add_argument("--aug-stop-frac", type=float, default=0.80)
 
     # Validation selection weights
-    p.add_argument("--val-ssim-weight", type=float, default=8.0)
-    p.add_argument("--val-mse-weight", type=float, default=0.002)
+    p.add_argument("--val-ssim-weight", type=float, default=10.0)
+    p.add_argument("--val-mse-weight", type=float, default=0.003)
 
     # Architecture (CRGNet <= 1.0M default)
     p.add_argument("--c0", type=int, default=32)
@@ -417,20 +420,23 @@ def parse_args():
     p.add_argument("--film-dim", type=int, default=32)
     p.add_argument("--cre-hidden", type=int, default=24)
     p.add_argument("--ffn-expand", type=int, default=1)
+    p.add_argument("--drop-path", type=float, default=0.05)
     p.add_argument("--no-cre", action="store_true")
     p.add_argument("--no-rcr", action="store_true")
     p.add_argument("--no-aesc", action="store_true")
     p.add_argument("--no-coarse-fft", action="store_true")
 
     # Clean 5-term CRGLoss weights
-    p.add_argument("--w-charb", type=float, default=1.0)
-    p.add_argument("--w-mse", type=float, default=4.0)
-    p.add_argument("--w-ssim", type=float, default=0.6)
-    p.add_argument("--w-fft", type=float, default=0.04)
-    p.add_argument("--w-perc", type=float, default=0.04)
-    p.add_argument("--w-lab", type=float, default=0.15)
+    p.add_argument("--w-charb", type=float, default=1.5)
+    p.add_argument("--w-mse", type=float, default=5.0)
+    p.add_argument("--w-log-mse", type=float, default=0.35)
+    p.add_argument("--log-eps", type=float, default=1e-3)
+    p.add_argument("--w-ssim", type=float, default=0.8)
+    p.add_argument("--w-fft", type=float, default=0.05)
+    p.add_argument("--w-perc", type=float, default=0.06)
+    p.add_argument("--w-lab", type=float, default=0.20)
     p.add_argument("--w-rel", type=float, default=0.20)
-    p.add_argument("--w-phys", type=float, default=0.10)
+    p.add_argument("--w-color", type=float, default=0.20)
     p.add_argument("--w-rel-tv", type=float, default=0.01)
     p.add_argument("--rel-gamma", type=float, default=4.0)
 

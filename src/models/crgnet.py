@@ -7,14 +7,17 @@ Core Scientific Question:
 
 Three unified, physically coupled modules driven by ONE latent field — the spatially-varying
 per-channel reliability map r(x) in (0, 1)^3:
-    1. CRE  (Channel Reliability Estimator): channel-symmetric observability cues + multi-scale
-       reliability & physical veil/transmission estimation (no hard-coded red-only heuristic).
+    1. CRE  (Channel Reliability Estimator): extracts channel-symmetric observability cues
+       (local mean, contrast, deficit, contrast share, veil/envelope, and soft gray-world
+       pre-anchor) and predicts the spatially-varying per-channel reliability field r(x).
     2. RCR  (Reliability-Guided Cross-Channel Restoration Backbone): 4-scale U-Net where r(x)
-       weights early reliable extraction, gates asymmetric Donor->Receiver channel attention
-       (R-MDTA), modulates spatial features (R-FiLM), and couples with coarse spectral FFT mixing.
-    3. AESC (Reliability-Aware Adaptive Enhancement Strength Controller): decoupled local color-
-       affine transformation + reliability-gated physical anchor blending + reliability-controlled
-       detail residual to prevent over-enhancement, noise amplification, and color distortion.
+       weights early reliable extraction, drives asymmetric Donor->Receiver channel attention
+       (R-MDTA) at coarse scales, modulates spatial features (R-FiLM), and couples with global
+       orthogonal RFFT spectral mixing.
+    3. AESC (Reliability-Aware Adaptive Enhancement Strength Controller): decouples restoration
+       into a smooth coarse-to-fine radiometric color-tone field I_color(x) (global water stats
+       + H/4 spatial residual modulated by unreliability 1 - r) plus a reliability- and contrast-
+       gated full-resolution detail residual g_enh(x; r, sigma) * delta_detail(x).
 """
 
 import torch
@@ -33,6 +36,22 @@ class LayerNorm2d(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.norm(x)
+
+
+class DropPath(nn.Module):
+    """Stochastic Depth per sample (no-op at eval time)."""
+
+    def __init__(self, drop_prob: float = 0.0):
+        super().__init__()
+        self.drop_prob = float(drop_prob)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob <= 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = x.new_empty(shape).bernoulli_(keep).div_(keep)
+        return x * mask
 
 
 class WaterStatsEncoder(nn.Module):
@@ -69,16 +88,16 @@ class WaterStatsEncoder(nn.Module):
 class ChannelReliabilityEstimator(nn.Module):
     """Module 1 (CRE): Channel-symmetric physical observability & reliability field estimator.
 
-    Predicts:
-        - r_map  (B, 3, H, W) in (0, 1): per-channel spatial reliability field.
-        - i_phys (B, 3, H, W) in [0, 1]: channel-symmetric physical pre-restoration anchor.
-        - cues   (B, 14, H, W): physical observability cue maps (mean, std, deficit, contrast ratio, veil, max).
+    Computes zero-parameter channel-symmetric observability cues (local mean, local contrast sigma,
+    channel luminance deficit, relative contrast share, lower/upper spectral envelopes, and a
+    bounded soft gray-world pre-anchor i_wb) and predicts the unified spatially-varying per-channel
+    reliability field r_map in (0, 1)^3.
     """
 
     def __init__(self, hidden: int = 24, film_dim: int = 32):
         super().__init__()
-        # 3 (raw) + 3 (loc_mean) + 3 (loc_std) + 3 (ch_deficit) + 3 (rel_contrast) + 2 (veil, max_ch) = 17
-        self.stem = nn.Conv2d(17, hidden, 3, padding=1)
+        # 3 (raw) + 3 (i_wb) + 3 (mu) + 3 (sigma) + 3 (deficit) + 3 (rel_contrast) + 2 (veil, env) = 20
+        self.stem = nn.Conv2d(20, hidden, 3, padding=1)
         self.enc1 = nn.Sequential(
             nn.Conv2d(hidden, hidden, 3, padding=1, groups=hidden),
             nn.SiLU(inplace=True),
@@ -100,12 +119,10 @@ class ChannelReliabilityEstimator(nn.Module):
             nn.Conv2d(hidden, hidden, 3, padding=1, groups=hidden),
             nn.SiLU(inplace=True),
         )
-        # Predicts 9 channels: 3 reliability logits, 3 veil logits, 3 transmission logits
-        self.head = nn.Conv2d(hidden, 9, 1)
+        self.head = nn.Conv2d(hidden, 3, 1)
         nn.init.normal_(self.head.weight, std=1e-3)
-        # Initialize r_map ~ 0.65, veil ~ 0.15, transmission ~ 0.85 -> near identity at step 0
-        with torch.no_grad():
-            self.head.bias.copy_(torch.tensor([0.6, 0.6, 0.6, -1.7, -1.7, -1.7, 1.7, 1.7, 1.7]))
+        # Initialize r_map ~ 0.65 (balanced reliability prior at step 0)
+        nn.init.constant_(self.head.bias, 0.6)
 
     @staticmethod
     def _avg15(t: torch.Tensor) -> torch.Tensor:
@@ -114,6 +131,12 @@ class ChannelReliabilityEstimator(nn.Module):
     def extract_observability_cues(self, x: torch.Tensor):
         with torch.autocast(device_type=x.device.type, enabled=False):
             xf = x.float().clamp(0.0, 1.0)
+            # Zero-param channel-symmetric soft gray-world pre-anchor (identity on clean balanced images)
+            ch_mean = xf.mean(dim=(-2, -1), keepdim=True)
+            ref_mean = ch_mean.mean(dim=1, keepdim=True)
+            gw_gain = (ref_mean / (ch_mean + 0.03)).clamp(0.65, 1.85)
+            i_wb = (xf * gw_gain).clamp(0.0, 1.0)
+
             avg6 = self._avg15(torch.cat((xf, xf.square()), dim=1))
             mu, sq = avg6.split(3, dim=1)
             sigma = (sq - mu.square()).clamp_min(0.0).add(1e-6).sqrt()
@@ -122,11 +145,11 @@ class ChannelReliabilityEstimator(nn.Module):
             rel_contrast = sigma / (sigma.sum(dim=1, keepdim=True) + 1e-3)
             veil = mu.amin(dim=1, keepdim=True)
             env = mu.amax(dim=1, keepdim=True)
-            cues = torch.cat((mu, sigma, deficit, rel_contrast, veil, env), dim=1)
-        return cues, sigma
+            cues = torch.cat((2.0 * i_wb - 1.0, mu, sigma, deficit, rel_contrast, veil, env), dim=1)
+        return cues, i_wb, sigma
 
     def forward(self, x: torch.Tensor, w_emb: torch.Tensor):
-        cues, loc_sigma = self.extract_observability_cues(x)
+        cues, i_wb, loc_sigma = self.extract_observability_cues(x)
         inp = torch.cat((2.0 * x - 1.0, cues.to(x.dtype)), dim=1)
         h0 = self.stem(inp)
         h0 = h0 + self.enc1(h0)
@@ -136,18 +159,8 @@ class ChannelReliabilityEstimator(nn.Module):
         h1 = h1 + self.mid(h1)
         h1_up = F.interpolate(h1, size=x.shape[-2:], mode="bilinear", align_corners=False)
         feat = self.fuse(torch.cat((h0, h1_up), dim=1))
-        raw = self.head(feat)
-
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            rf = raw.float()
-            r_logit, b_logit, t_logit = rf.split(3, dim=1)
-            r_map = torch.sigmoid(r_logit)
-            b_veil = torch.sigmoid(b_logit)
-            # Transmission bounded in [0.22, 1.0] to prevent division blow-up & noise explosion
-            t_map = 0.22 + 0.78 * torch.sigmoid(t_logit)
-            xf = x.float().clamp(0.0, 1.0)
-            i_phys = ((xf - (1.0 - t_map) * b_veil) / t_map).clamp(0.0, 1.0)
-        return r_map, i_phys, b_veil, t_map, loc_sigma
+        r_map = torch.sigmoid(self.head(feat).float())
+        return r_map, i_wb, loc_sigma
 
 
 class CoarseFFTBlock(nn.Module):
@@ -205,8 +218,9 @@ class RCRSpatialBlock(nn.Module):
         self,
         channels: int,
         film_dim: int = 32,
-        ffn_expand: int = 2,
+        ffn_expand: int = 1,
         use_reliability: bool = True,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         self.use_reliability = use_reliability
@@ -220,9 +234,7 @@ class RCRSpatialBlock(nn.Module):
 
         # Reliability-Conditioned Simplified Channel Attention (RCA)
         rca_in = channels + (3 if use_reliability else 0)
-        self.rca = nn.Sequential(
-            nn.Conv2d(rca_in, channels, 1),
-        )
+        self.rca = nn.Conv2d(rca_in, channels, 1)
         self.pw2 = nn.Conv2d(channels, channels, 1)
         self.beta = nn.Parameter(torch.full((1, channels, 1, 1), 0.1))
 
@@ -232,6 +244,7 @@ class RCRSpatialBlock(nn.Module):
         self.ffn1 = nn.Conv2d(channels, 2 * hid, 1)
         self.ffn2 = nn.Conv2d(hid, channels, 1)
         self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.1))
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
     def forward(self, x: torch.Tensor, r_s: torch.Tensor, w_emb: torch.Tensor) -> torch.Tensor:
         h = self.cond(self.norm1(x), r_s, w_emb)
@@ -243,18 +256,17 @@ class RCRSpatialBlock(nn.Module):
             r_gap = r_s.to(h.dtype).mean(dim=(-2, -1), keepdim=True)
             gap = torch.cat((gap, r_gap), dim=1)
         h = h * self.rca(gap)
-        x = x + self.beta * self.pw2(h)
+        x = x + self.drop_path(self.beta * self.pw2(h))
 
         f1, f2 = self.ffn1(self.norm2(x)).chunk(2, dim=1)
-        return x + self.gamma * self.ffn2(f1 * f2)
+        return x + self.drop_path(self.gamma * self.ffn2(f1 * f2))
 
 
 class RCRCrossAttnBlock(nn.Module):
     """Reliability-Guided Asymmetric Donor->Receiver Cross-Channel Attention Block (Scales H/4, H/8).
 
-    Key innovation: In underwater images, degraded channels (low r) query reliable channels (high r),
-    while Keys and Values are modulated by spatial reliability r_s so reliable channels serve as
-    clean information donors without degraded noise corrupting attention keys/values.
+    Degraded channels (low r) query reliable channels (high r), while Keys and Values are modulated
+    by spatial reliability r_s so reliable channels serve as clean information donors.
     """
 
     def __init__(
@@ -262,8 +274,9 @@ class RCRCrossAttnBlock(nn.Module):
         channels: int,
         num_heads: int = 4,
         film_dim: int = 32,
-        ffn_expand: int = 2,
+        ffn_expand: int = 1,
         use_reliability: bool = True,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         if channels % num_heads != 0:
@@ -277,8 +290,6 @@ class RCRCrossAttnBlock(nn.Module):
         self.qkv_dw = nn.Conv2d(3 * channels, 3 * channels, 3, padding=1, groups=3 * channels, bias=False)
 
         if use_reliability:
-            # Asymmetric reliability gating: Query boost for degraded regions (1 - r),
-            # Donor confidence weight for Keys & Values from reliable regions (r).
             self.r_q = nn.Conv2d(3, channels, 1)
             self.r_kv = nn.Conv2d(3, 2 * channels, 1)
             nn.init.normal_(self.r_q.weight, std=1e-3)
@@ -290,13 +301,14 @@ class RCRCrossAttnBlock(nn.Module):
         self.proj = nn.Conv2d(channels, channels, 1)
         self.beta = nn.Parameter(torch.full((1, channels, 1, 1), 0.1))
 
-        # Multi-scale Gated Depthwise FFN
+        # Gated Depthwise FFN
         hid = channels * ffn_expand
         self.norm2 = LayerNorm2d(channels)
         self.ffn1 = nn.Conv2d(channels, 2 * hid, 1)
         self.ffn_dw = nn.Conv2d(2 * hid, 2 * hid, 3, padding=1, groups=2 * hid)
         self.ffn2 = nn.Conv2d(hid, channels, 1)
         self.gamma = nn.Parameter(torch.full((1, channels, 1, 1), 0.1))
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
     def forward(self, x: torch.Tensor, r_s: torch.Tensor, w_emb: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
@@ -305,7 +317,6 @@ class RCRCrossAttnBlock(nn.Module):
 
         if self.use_reliability and r_s is not None:
             rt = r_s.to(hn.dtype)
-            # Low-reliability regions (1 - r) actively query; high-reliability regions (r) donate K/V
             q = q * (1.0 + 0.5 * self.r_q(1.0 - rt).tanh())
             rk, rv = self.r_kv(rt).chunk(2, dim=1)
             k = k * (1.0 + 0.5 * rk.tanh())
@@ -319,105 +330,128 @@ class RCRCrossAttnBlock(nn.Module):
             attn = ((qn @ kn.transpose(-2, -1)) * self.temp.float()).softmax(dim=-1)
             out = (attn @ vn).view(b, c, h, w).to(x.dtype)
 
-        x = x + self.beta * self.proj(out)
+        x = x + self.drop_path(self.beta * self.proj(out))
 
         f1, f2 = self.ffn_dw(self.ffn1(self.norm2(x))).chunk(2, dim=1)
-        return x + self.gamma * self.ffn2(f1 * f2)
+        return x + self.drop_path(self.gamma * self.ffn2(f1 * f2))
 
 
 class AdaptiveStrengthController(nn.Module):
-    """Module 3 (AESC): Reliability-aware decoupled color-affine & adaptive detail controller.
+    """Module 3 (AESC): Coarse-to-fine smooth radiometric color field + reliability-gated detail.
 
-    Outputs:
-        J_hat = (1 - g_phys) * I_color + g_phys * I_phys + g_detail * delta_detail
-    where I_color = (I + dA) * x + db is a spatially smooth 3x3 local color-affine map,
-    g_phys(x; r) blends the physical anchor where channel reliability is low, and
-    g_detail(x; r, sigma) adaptively controls high-frequency detail strength to prevent
-    noise amplification, halos, and over-saturation.
+    Decouples underwater restoration into two physically matched spatial regimes:
+        1. Smooth Coarse-to-Fine Radiometric Color Field I_color(x):
+           Global color-tone transform from water stats w_emb + spatially smooth H/4 affine/tone
+           residual modulated by local unreliability (1 - r_bar), preventing pixel-wise color
+           memorization and chromatic artifacts on unseen scenes.
+        2. Reliability- & Contrast-Gated Full-Resolution Detail Enhancement:
+           J_hat(x) = I_color(x) + g_enh(x; r, sigma) * delta_detail(x)
+           preserves clean high-reliability images cleanly while restoring fine edges and local
+           contrast without noise amplification or over-saturation.
     """
 
-    def __init__(self, in_ch: int, use_aesc: bool = True, use_cre: bool = True):
+    def __init__(self, fine_ch: int, coarse_ch: int, film_dim: int = 32, use_aesc: bool = True, use_cre: bool = True):
         super().__init__()
         self.use_aesc = use_aesc
         self.use_cre = use_cre
         if not use_aesc:
-            self.simple_head = nn.Conv2d(in_ch, 3, 3, padding=1)
-            nn.init.zeros_(self.simple_head.weight)
+            self.simple_head = nn.Conv2d(fine_ch, 3, 3, padding=1)
+            nn.init.normal_(self.simple_head.weight, std=1e-3)
             nn.init.zeros_(self.simple_head.bias)
             return
 
-        # Smooth color-affine branch (9 matrix deltas + 3 bias + 3 quadratic tone = 15)
-        self.color_head = nn.Sequential(
-            nn.Conv2d(in_ch + 3, in_ch, 3, padding=1, groups=1),
+        # 1a. Global water-conditioned radiometric affine + quadratic tone (15 params)
+        self.global_color = nn.Sequential(
+            nn.Linear(film_dim, 64),
             nn.SiLU(inplace=True),
-            nn.Conv2d(in_ch, 15, 1),
+            nn.Linear(64, 15),
         )
-        nn.init.normal_(self.color_head[-1].weight, std=1e-3)
-        nn.init.zeros_(self.color_head[-1].bias)
+        nn.init.normal_(self.global_color[-1].weight, std=1e-3)
+        nn.init.zeros_(self.global_color[-1].bias)
 
-        # High-frequency detail residual branch
-        self.detail_head = nn.Sequential(
-            nn.Conv2d(in_ch, in_ch, 3, padding=1, groups=in_ch),
+        # 1b. Spatially smooth H/4 non-uniform radiometric residual (compact, zero pixel-overfit)
+        coarse_in = coarse_ch + (3 if use_cre else 0)
+        self.spatial_color = nn.Sequential(
+            nn.Conv2d(coarse_in, 48, 1),
             nn.SiLU(inplace=True),
-            nn.Conv2d(in_ch, 3, 1),
+            nn.Conv2d(48, 48, 3, padding=1, groups=48),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(48, 15, 1),
+        )
+        nn.init.normal_(self.spatial_color[-1].weight, std=1e-3)
+        nn.init.zeros_(self.spatial_color[-1].bias)
+
+        # 2a. Full-resolution detail & local contrast residual branch
+        self.detail_head = nn.Sequential(
+            nn.Conv2d(fine_ch, fine_ch, 3, padding=1, groups=fine_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(fine_ch, 3, 1),
         )
         nn.init.normal_(self.detail_head[-1].weight, std=1e-3)
         nn.init.zeros_(self.detail_head[-1].bias)
 
-        # Reliability-conditioned adaptive strength gates (g_phys: 3ch, g_detail: 3ch)
-        gate_in = in_ch + (6 if use_cre else 3)
+        # 2b. Reliability- & contrast-conditioned enhancement strength gate g_enh in (0, 1)^3
+        gate_in = fine_ch + (6 if use_cre else 0)
         self.gate_head = nn.Sequential(
-            nn.Conv2d(gate_in, in_ch // 2, 1),
+            nn.Conv2d(gate_in, fine_ch // 2, 1),
             nn.SiLU(inplace=True),
-            nn.Conv2d(in_ch // 2, 6, 1),
+            nn.Conv2d(fine_ch // 2, 3, 1),
         )
         nn.init.normal_(self.gate_head[-1].weight, std=1e-3)
-        # Start conservative: g_phys ~ 0.15, g_detail ~ 0.50
-        with torch.no_grad():
-            self.gate_head[-1].bias.copy_(torch.tensor([-1.7, -1.7, -1.7, 0.0, 0.0, 0.0]))
+        nn.init.zeros_(self.gate_head[-1].bias)  # starts at g_enh ~ 0.5
 
     def forward(
         self,
-        feat: torch.Tensor,
+        feat_fine: torch.Tensor,
+        feat_coarse: torch.Tensor,
         x_in: torch.Tensor,
-        i_phys: torch.Tensor,
-        r_map: torch.Tensor,
+        w_emb: torch.Tensor,
+        r0: torch.Tensor,
+        r2: torch.Tensor,
         loc_sigma: torch.Tensor,
     ):
         if not self.use_aesc:
-            res = self.simple_head(feat).float()
-            out = x_in.float() + res
-            return out, None, None, None
+            res = self.simple_head(feat_fine).float()
+            return x_in.float() + res, None, None
 
-        r_in = r_map.to(feat.dtype) if (self.use_cre and r_map is not None) else torch.full_like(x_in, 0.5)
-        color_params = self.color_head(torch.cat((feat, 1.0 - r_in), dim=1)).float()
-        detail_res = self.detail_head(feat).float()
+        # Coarse-to-fine smooth color-tone field
+        glob_p = self.global_color(w_emb).float()[:, :, None, None]
+        if self.use_cre and r2 is not None:
+            c_in = torch.cat((feat_coarse, (1.0 - r2).to(feat_coarse.dtype)), dim=1)
+        else:
+            c_in = feat_coarse
+        spat_p_low = self.spatial_color(c_in).float()
+        spat_p = F.interpolate(spat_p_low, size=x_in.shape[-2:], mode="bilinear", align_corners=False)
 
-        gate_parts = [feat, 1.0 - r_in]
-        if self.use_cre and loc_sigma is not None:
-            gate_parts.append(loc_sigma.to(feat.dtype))
-        gates_raw = self.gate_head(torch.cat(gate_parts, dim=1)).float()
+        detail_res = self.detail_head(feat_fine).float()
+
+        gate_parts = [feat_fine]
+        if self.use_cre and r0 is not None:
+            gate_parts.append((1.0 - r0).to(feat_fine.dtype))
+            gate_parts.append(loc_sigma.to(feat_fine.dtype))
+        g_enh = torch.sigmoid(self.gate_head(torch.cat(gate_parts, dim=1)).float())
 
         with torch.autocast(device_type=x_in.device.type, enabled=False):
             xf = x_in.float().clamp(0.0, 1.0)
-            # Smooth local 3x3 color-affine + quadratic tone
-            da = 1.5 * color_params[:, :9].tanh().unflatten(1, (3, 3))
+            if self.use_cre and r0 is not None:
+                # Smooth unreliability modulation: clean high-r regions keep minimal spatial distortion
+                unrel = 0.25 + 0.75 * (1.0 - r0.float().mean(dim=1, keepdim=True))
+                color_p = glob_p + unrel * spat_p
+            else:
+                color_p = glob_p + spat_p
+
+            da = 1.2 * color_p[:, :9].tanh().unflatten(1, (3, 3))
             eye3 = torch.eye(3, device=xf.device, dtype=xf.dtype).view(1, 3, 3, 1, 1)
-            db = 0.75 * color_params[:, 9:12].tanh()
-            dq = 0.75 * color_params[:, 12:15].tanh()
+            db = 0.6 * color_p[:, 9:12].tanh()
+            dq = 0.6 * color_p[:, 12:15].tanh()
             i_color = ((eye3 + da) * xf[:, None]).sum(dim=2) + db + dq * xf * (1.0 - xf)
 
-            g_phys_raw, g_det_raw = gates_raw.split(3, dim=1)
-            g_phys = torch.sigmoid(g_phys_raw) if (self.use_cre and i_phys is not None) else torch.zeros_like(xf)
-            g_detail = torch.sigmoid(g_det_raw)
-
-            base = (1.0 - g_phys) * i_color + g_phys * (i_phys.float() if i_phys is not None else xf)
-            out = base + g_detail * (0.5 * detail_res.tanh())
-        return out, i_color, g_phys, g_detail
+            out = i_color + g_enh * (0.5 * detail_res.tanh())
+        return out, i_color, g_enh
 
 
 class CRGNet(nn.Module):
-    """Unified Channel-Reliability-Guided Network for Underwater Image Restoration (~0.92M params)."""
+    """Unified Channel-Reliability-Guided Network for Underwater Image Restoration (~0.94M params)."""
 
     def __init__(
         self,
@@ -432,6 +466,7 @@ class CRGNet(nn.Module):
         film_dim: int = 32,
         cre_hidden: int = 24,
         ffn_expand: int = 1,
+        drop_path: float = 0.05,
         use_cre: bool = True,
         use_rcr: bool = True,
         use_aesc: bool = True,
@@ -448,27 +483,36 @@ class CRGNet(nn.Module):
             self.cre = ChannelReliabilityEstimator(hidden=cre_hidden, film_dim=film_dim)
 
         # Reliability-Weighted Dual-Stream Stem:
-        # When use_cre: [x_in (3), x_in * r (3), i_phys (3), (i_phys - x_in) * (1 - r) (3), r (3)] = 15 ch
+        # When use_cre: [x_in (3), x_in * r (3), i_wb (3), (i_wb - x_in) * (1 - r) (3), r (3)] = 15 ch
         stem_in = 15 if use_cre else 3
         self.stem = nn.Conv2d(stem_in, c0, 3, padding=1)
 
+        # Depth-scaled DropPath schedule (0 at shallow fine layers -> drop_path at bottleneck -> 0 at refine)
+        dp_enc0 = [drop_path * 0.15] * enc_blocks[0]
+        dp_enc1 = [drop_path * 0.40] * enc_blocks[1]
+        dp_enc2 = [drop_path * 0.75] * enc_blocks[2]
+        dp_mid = [drop_path * 1.00] * mid_blocks
+        dp_dec2 = [drop_path * 0.75] * dec_blocks[0]
+        dp_dec1 = [drop_path * 0.40] * dec_blocks[1]
+        dp_dec0 = [drop_path * 0.15] * dec_blocks[2]
+
         # Encoder (H -> H/2 -> H/4 -> H/8)
-        self.enc0 = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr) for _ in range(enc_blocks[0])])
+        self.enc0 = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr, dp) for dp in dp_enc0])
         self.down0 = nn.Conv2d(c0, c1, 2, stride=2)
 
-        self.enc1 = nn.ModuleList([RCRSpatialBlock(c1, film_dim, ffn_expand, self.use_rcr) for _ in range(enc_blocks[1])])
+        self.enc1 = nn.ModuleList([RCRSpatialBlock(c1, film_dim, ffn_expand, self.use_rcr, dp) for dp in dp_enc1])
         self.down1 = nn.Conv2d(c1, c2, 2, stride=2)
 
         self.enc2 = nn.ModuleList([
-            RCRCrossAttnBlock(c2, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr)
-            for _ in range(enc_blocks[2])
+            RCRCrossAttnBlock(c2, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr, drop_path=dp)
+            for dp in dp_enc2
         ])
         self.down2 = nn.Conv2d(c2, c3, 2, stride=2)
 
         # Bottleneck (H/8): Donor->Receiver Cross-Channel Attention + Global Spectral FFT
         self.mid = nn.ModuleList([
-            RCRCrossAttnBlock(c3, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr)
-            for _ in range(mid_blocks)
+            RCRCrossAttnBlock(c3, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr, drop_path=dp)
+            for dp in dp_mid
         ])
         self.mid_fft = CoarseFFTBlock(c3) if use_coarse_fft else nn.Identity()
 
@@ -476,23 +520,23 @@ class CRGNet(nn.Module):
         self.up2 = nn.Sequential(nn.Conv2d(c3, c2 * 4, 1, bias=False), nn.PixelShuffle(2))
         self.fuse2 = nn.Conv2d(2 * c2, c2, 1)
         self.dec2 = nn.ModuleList([
-            RCRCrossAttnBlock(c2, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr)
-            for _ in range(dec_blocks[0])
+            RCRCrossAttnBlock(c2, num_heads=4, film_dim=film_dim, ffn_expand=ffn_expand, use_reliability=self.use_rcr, drop_path=dp)
+            for dp in dp_dec2
         ])
 
         self.up1 = nn.Sequential(nn.Conv2d(c2, c1 * 4, 1, bias=False), nn.PixelShuffle(2))
         self.fuse1 = nn.Conv2d(2 * c1, c1, 1)
-        self.dec1 = nn.ModuleList([RCRSpatialBlock(c1, film_dim, ffn_expand, self.use_rcr) for _ in range(dec_blocks[1])])
+        self.dec1 = nn.ModuleList([RCRSpatialBlock(c1, film_dim, ffn_expand, self.use_rcr, dp) for dp in dp_dec1])
 
         self.up0 = nn.Sequential(nn.Conv2d(c1, c0 * 4, 1, bias=False), nn.PixelShuffle(2))
         self.fuse0 = nn.Conv2d(2 * c0, c0, 1)
-        self.dec0 = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr) for _ in range(dec_blocks[2])])
+        self.dec0 = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr, dp) for dp in dp_dec0])
 
-        # Full-Resolution Refinement
-        self.refine = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr) for _ in range(ref_blocks)])
+        # Full-Resolution Refinement (zero DropPath for crisp final reconstruction)
+        self.refine = nn.ModuleList([RCRSpatialBlock(c0, film_dim, ffn_expand, self.use_rcr, 0.0) for _ in range(ref_blocks)])
 
         # Module 3: Reliability-Aware Adaptive Enhancement Strength Controller (AESC)
-        self.aesc = AdaptiveStrengthController(c0, use_aesc=use_aesc, use_cre=use_cre)
+        self.aesc = AdaptiveStrengthController(c0, c2, film_dim=film_dim, use_aesc=use_aesc, use_cre=use_cre)
 
     @staticmethod
     def _run_stage(blocks: nn.ModuleList, x: torch.Tensor, r_s: torch.Tensor, w_emb: torch.Tensor) -> torch.Tensor:
@@ -501,7 +545,7 @@ class CRGNet(nn.Module):
         return x
 
     def forward(self, image: torch.Tensor, return_aux: bool = False):
-        b, _, h0, w0 = image.shape
+        _, _, h0, w0 = image.shape
         pad_h = (-h0) % 8
         pad_w = (-w0) % 8
         x_in = F.pad(image, (0, pad_w, 0, pad_h), mode="reflect") if (pad_h or pad_w) else image
@@ -509,26 +553,26 @@ class CRGNet(nn.Module):
         w_emb = self.water_enc(x_in)
 
         if self.use_cre:
-            r0, i_phys, b_veil, t_map, loc_sigma = self.cre(x_in, w_emb)
+            r0, i_wb, loc_sigma = self.cre(x_in, w_emb)
             r1 = F.avg_pool2d(r0, 2)
             r2 = F.avg_pool2d(r1, 2)
             r3 = F.avg_pool2d(r2, 2)
 
             rt = r0.to(x_in.dtype)
-            pt = i_phys.to(x_in.dtype)
+            wt = i_wb.to(x_in.dtype)
             stem_in = torch.cat(
                 (
                     2.0 * x_in - 1.0,
                     (2.0 * x_in - 1.0) * rt,
-                    2.0 * pt - 1.0,
-                    (pt - x_in) * (1.0 - rt),
+                    2.0 * wt - 1.0,
+                    (wt - x_in) * (1.0 - rt),
                     2.0 * rt - 1.0,
                 ),
                 dim=1,
             )
         else:
             r0 = r1 = r2 = r3 = None
-            i_phys = b_veil = t_map = loc_sigma = None
+            i_wb = loc_sigma = None
             stem_in = 2.0 * x_in - 1.0
 
         # Encoder
@@ -543,29 +587,26 @@ class CRGNet(nn.Module):
         d0 = self._run_stage(self.dec0, self.fuse0(torch.cat((self.up0(d1), e0), dim=1)), r0, w_emb)
         feat = self._run_stage(self.refine, d0, r0, w_emb)
 
-        out, i_color, g_phys, g_detail = self.aesc(feat, x_in, i_phys, r0, loc_sigma)
+        out, i_color, g_enh = self.aesc(feat, d2, x_in, w_emb, r0, r2, loc_sigma)
 
         if pad_h or pad_w:
             out = out[:, :, :h0, :w0]
             if return_aux:
                 if r0 is not None:
                     r0 = r0[:, :, :h0, :w0]
-                if i_phys is not None:
-                    i_phys = i_phys[:, :, :h0, :w0]
+                if i_wb is not None:
+                    i_wb = i_wb[:, :, :h0, :w0]
                 if i_color is not None:
                     i_color = i_color[:, :, :h0, :w0]
-                if g_phys is not None:
-                    g_phys = g_phys[:, :, :h0, :w0]
-                if g_detail is not None:
-                    g_detail = g_detail[:, :, :h0, :w0]
+                if g_enh is not None:
+                    g_enh = g_enh[:, :, :h0, :w0]
 
         if return_aux:
             aux = {
                 "r_map": r0,
-                "i_phys": i_phys,
+                "i_wb": i_wb,
                 "i_color": i_color,
-                "g_phys": g_phys,
-                "g_detail": g_detail,
+                "g_enh": g_enh,
             }
             return out, aux
         return out
