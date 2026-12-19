@@ -64,18 +64,27 @@ class CRGLoss(nn.Module):
         self.vgg = None
         if w_perc > 0.0:
             from pathlib import Path
-            from torchvision.models import VGG16_Weights, vgg16
+            from torchvision.models import VGG16_Weights, vgg16, vgg19
 
-            local_cands = [
+            local_v16 = [
                 Path("/home/user/pre_trained_VGG/vgg16-397923af.pth"),
                 Path("/home/user/.cache/torch/hub/checkpoints/vgg16-397923af.pth"),
                 Path.home() / ".cache/torch/hub/checkpoints/vgg16-397923af.pth",
             ]
-            local_ckpt = next((p for p in local_cands if p.is_file()), None)
-            if local_ckpt is not None:
+            local_v19 = [
+                Path("/home/user/orm_v5_gold/pretrained/vgg19-dcbb9e9d.pth"),
+                Path("/home/user/.cache/torch/hub/checkpoints/vgg19-dcbb9e9d.pth"),
+            ]
+            ckpt16 = next((p for p in local_v16 if p.is_file()), None)
+            ckpt19 = next((p for p in local_v19 if p.is_file()), None)
+            if ckpt16 is not None:
                 model_vgg = vgg16(weights=None)
-                model_vgg.load_state_dict(torch.load(local_ckpt, map_location="cpu"), strict=True)
+                model_vgg.load_state_dict(torch.load(ckpt16, map_location="cpu"), strict=True)
                 feats = model_vgg.features[:16].eval()
+            elif ckpt19 is not None:
+                model_vgg = vgg19(weights=None)
+                model_vgg.load_state_dict(torch.load(ckpt19, map_location="cpu"), strict=True)
+                feats = model_vgg.features[:18].eval()
             else:
                 feats = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features[:16].eval()
             for p in feats.parameters():

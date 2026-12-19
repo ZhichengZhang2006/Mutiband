@@ -148,9 +148,27 @@ def mambacue_metrics(pred: np.ndarray, target: np.ndarray = None) -> dict:
 
 
 def load_lpips(device: torch.device):
-    import pyiqa
+    try:
+        import pyiqa
 
-    return pyiqa.create_metric("lpips-vgg", device=device).eval()
+        return pyiqa.create_metric("lpips-vgg", device=device).eval()
+    except Exception as exc:
+        print(f"[WARN] pyiqa lpips-vgg unavailable offline ({exc}); trying fallback lpips or NaN.", flush=True)
+        try:
+            import sys
+            extra = "/home/user/orm_v5_gold/extra_deps"
+            if extra not in sys.path:
+                sys.path.insert(0, extra)
+            import lpips as lpips_pkg
+
+            fn = lpips_pkg.LPIPS(net="vgg", verbose=False).to(device).eval()
+
+            def _wrapped(pred, target):
+                return fn(pred * 2.0 - 1.0, target * 2.0 - 1.0).mean()
+
+            return _wrapped
+        except Exception:
+            return lambda pred, target: torch.tensor(float("nan"), device=pred.device)
 
 
 @torch.no_grad()
